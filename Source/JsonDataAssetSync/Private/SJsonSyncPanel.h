@@ -103,8 +103,8 @@ private:
 	/** Listed because the defaults of the asset's class changed. */
 	bool bSelectedClassChanged = false;
 	/** Set if the JSON was written for another class than the asset has. */
-	FString SelectedJsonParent;
-	FString SelectedAssetParent;
+	FString SelectedJsonClass;
+	FString SelectedAssetClass;
 
 	/** The user's choices by package and key, so that switching assets or a refresh keeps them. */
 	TMap<FString, TMap<FString, FKeyChoice>> Choices;

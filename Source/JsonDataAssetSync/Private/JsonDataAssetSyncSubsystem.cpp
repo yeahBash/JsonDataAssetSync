@@ -119,19 +119,19 @@ namespace
 		return Hash.IsZero() ? FString() : LexToString(Hash);
 	}
 
-	/** The JSON names a class and it is not the asset's. An empty parent field in the JSON makes no claim. */
-	bool ParentDiffers(const FAssetDefaults& File, const FAssetDefaults& Current)
+	/** The JSON names a class and it is not the asset's. An empty class field in the JSON makes no claim. */
+	bool ClassDiffers(const FAssetDocument& File, const FAssetDocument& Current)
 	{
-		return !File.Parent.IsEmpty() && !File.Parent.Equals(Current.Parent, ESearchCase::CaseSensitive);
+		return !File.Class.IsEmpty() && !File.Class.Equals(Current.Class, ESearchCase::CaseSensitive);
 	}
 
 	/**
 	 * Parses a JSON file and completes it for the asset (see Complete), so that it compares with Capture key by key: keys it lacks get
 	 * the class default, renamed properties their new name. bLog: logs what Complete reported, e.g. skipped unknown keys.
 	 */
-	bool ParseFile(const FString& Text, UObject* Asset, FAssetDefaults& OutDoc, FString& OutError, bool bLog = false)
+	bool ParseFile(const FString& Text, UObject* Asset, FAssetDocument& OutDoc, FString& OutError, bool bLog = false)
 	{
-		FAssetDefaults Doc;
+		FAssetDocument Doc;
 		if (!FromJson(Text, Doc, OutError))
 		{
 			return false;
@@ -531,13 +531,6 @@ void UJsonDataAssetSyncSubsystem::SyncFromJson()
 		if (!bResolved && Entry && !Entry->bPending && Entry->JsonHash == FileHash && !bAssetChanged)
 		{
 			// Neither side changed since the last sync: skip without loading the asset.
-			if (Entry->AssetHash.IsEmpty() && !SavedHash.IsEmpty())
-			{
-				// Recorded by an older plugin version: take the asset as it is now as the synced one, as that version did.
-				FSyncEntry Adopted = *Entry;
-				Adopted.AssetHash = SavedHash;
-				Cache.Set(PackageName, Adopted);
-			}
 			continue;
 		}
 
@@ -625,7 +618,7 @@ void UJsonDataAssetSyncSubsystem::AutoApply(const TArray<FString>& Packages)
 	for (const FString& PackageName : Packages)
 	{
 		FPendingView View;
-		if (!GetPendingView(PackageName, View) || !View.Error.IsEmpty() || !CanAutoApply(View.bHasBase, View.ParentDiffers(), View.Keys))
+		if (!GetPendingView(PackageName, View) || !View.Error.IsEmpty() || !CanAutoApply(View.bHasBase, View.ClassDiffers(), View.Keys))
 		{
 			continue;
 		}
@@ -687,7 +680,7 @@ void UJsonDataAssetSyncSubsystem::CheckClasses(TArray<FString>& OutListed, TArra
 		}
 		if (!Stored)
 		{
-			// Not checked before (e.g. the first start with this plugin version): what the assets hold now is the starting point.
+			// Not checked before (a new class, or a new cache): what the assets hold now is the starting point.
 			Cache.SetClassHash(ClassPath, Hash);
 			continue;
 		}
@@ -825,14 +818,14 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 	State.FileHash = FileHash;
 	// Still a class change if it was pending as one: Detect runs again for a pending asset at each start.
 	State.bClassChanged = bClassChanged || (OldEntry && OldEntry->bPending && OldEntry->bClassChanged);
-	FAssetDefaults FileDoc;
+	FAssetDocument FileDoc;
 	if (ParseFile(Text, Asset, FileDoc, State.Error, true))
 	{
 		State.File = MoveTemp(FileDoc);
 	}
-	const FAssetDefaults Current = Capture(Asset);
-	const bool bParentDiffers = State.File && ParentDiffers(*State.File, Current);
-	if (State.File && !bParentDiffers && ValuesEqual(*State.File, Current))
+	const FAssetDocument Current = Capture(Asset);
+	const bool bClassDiffers = State.File && ClassDiffers(*State.File, Current);
+	if (State.File && !bClassDiffers && ValuesEqual(*State.File, Current))
 	{
 		// They match, e.g. a teammate committed both, or only values the JSON does not hold changed. Record saved state only: recording an
 		// unsaved match would hide the difference after an editor restart.
@@ -857,14 +850,14 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 	Inputs.bJsonChanged = !OldEntry || OldEntry->JsonHash != FileHash;
 	Inputs.bAssetChanged = bAssetChanged;
 	Inputs.bAssetDirty = IsDirty(Asset);
-	Inputs.bParentDiffers = bParentDiffers;
+	Inputs.bClassDiffers = bClassDiffers;
 	Inputs.bClassChanged = bClassChanged;
 	switch (ChooseBase(Inputs))
 	{
 	case EBaseSource::Stored:
 	{
-		// Completed as well: a base stored by an older plugin version holds only the values that differed from the class defaults.
-		FAssetDefaults Base;
+		// Completed as well, for properties added to the class since the base was stored.
+		FAssetDocument Base;
 		if (Cache.LoadBase(PackageName, Base))
 		{
 			State.Base = Complete(Asset, Base);
@@ -889,10 +882,10 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 		// Never synced on this machine, or both sides changed: unknown, every key is a conflict.
 		break;
 	}
-	if (bParentDiffers)
+	if (bClassDiffers)
 	{
 		UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: the JSON was written for class %s, the asset's class is %s"), *PackageName,
-			*State.File->Parent, *Current.Parent);
+			*State.File->Class, *Current.Class);
 	}
 
 	if (State.File)
@@ -941,12 +934,12 @@ bool UJsonDataAssetSyncSubsystem::GetPendingView(const FString& PackageName, FPe
 		OutView.Error = TEXT("cannot load the asset");
 		return true;
 	}
-	const FAssetDefaults Current = Capture(Asset);
+	const FAssetDocument Current = Capture(Asset);
 	OutView.Keys = DiffKeys(State->Base.GetPtrOrNull(), *State->File, Current);
-	if (ParentDiffers(*State->File, Current))
+	if (ClassDiffers(*State->File, Current))
 	{
-		OutView.JsonParent = State->File->Parent;
-		OutView.AssetParent = Current.Parent;
+		OutView.JsonClass = State->File->Class;
+		OutView.AssetClass = Current.Class;
 	}
 	return true;
 }
@@ -1019,7 +1012,7 @@ TArray<FString> UJsonDataAssetSyncSubsystem::ApplyBatch(const TArray<TPair<FStri
 	{
 		FString PackageName;
 		UObject* Asset = nullptr;
-		FAssetDefaults Doc;
+		FAssetDocument Doc;
 	};
 	TArray<FItem> Items;
 	TArray<FString> Failed;
@@ -1075,7 +1068,7 @@ TArray<FString> UJsonDataAssetSyncSubsystem::ApplyBatch(const TArray<TPair<FStri
 			}
 			if (Result.Changed.Num() > 0)
 			{
-				MarkModified(Item.Asset);
+				Item.Asset->MarkPackageDirty();
 				Changed.Add(GetAssetName(Item.PackageName));
 				ChangedPackages.Add(Item.PackageName);
 				UE_LOG(LogJsonDataAssetSync, Display, TEXT("%s: applied %s"), *Item.PackageName, *FString::Join(Result.Changed, TEXT(", ")));
@@ -1174,7 +1167,7 @@ void UJsonDataAssetSyncSubsystem::Resolve(const FString& PackageName, UObject* A
 		{
 			FString Text;
 			Res.FileHash = ReadJsonHash(GetJsonPath(PackageName), Text);
-			FAssetDefaults Doc;
+			FAssetDocument Doc;
 			FString Error;
 			if (ParseFile(Text, Asset, Doc, Error))
 			{
@@ -1197,7 +1190,7 @@ void UJsonDataAssetSyncSubsystem::MarkChangedAfterReview(const FString& PackageN
 	Resolved.RemoveAndCopyValue(PackageName, Res);
 	FPending State;
 	State.FileHash = HashText(Text);
-	FAssetDefaults FileDoc;
+	FAssetDocument FileDoc;
 	if (ParseFile(Text, FindLoadedAsset(PackageName), FileDoc, State.Error))
 	{
 		State.File = MoveTemp(FileDoc);
@@ -1235,7 +1228,7 @@ bool UJsonDataAssetSyncSubsystem::OverwriteJson(const FString& PackageName)
 		FResolved& Res = Resolved.Add(PackageName);
 		FString Text;
 		Res.FileHash = ReadJsonHash(GetJsonPath(PackageName), Text);
-		FAssetDefaults Doc;
+		FAssetDocument Doc;
 		FString Error;
 		if (ParseFile(Text, Asset, Doc, Error))
 		{
@@ -1251,7 +1244,7 @@ bool UJsonDataAssetSyncSubsystem::WriteJson(UObject* Asset)
 {
 	const FString PackageName = Asset->GetPackage()->GetName();
 	const FString Path = GetJsonPath(PackageName);
-	const FAssetDefaults Doc = Capture(Asset);
+	const FAssetDocument Doc = Capture(Asset);
 	bool bWritten = false;
 	if (!SaveFileIfChanged(Path, Doc, bWritten))
 	{
@@ -1460,7 +1453,7 @@ void UJsonDataAssetSyncSubsystem::OnPackageSaved(const FString& PackageFileName,
 		FPending State;
 		State.FileHash = HashText(Text);
 		State.bClassChanged = bClassChanged;
-		FAssetDefaults FileDoc;
+		FAssetDocument FileDoc;
 		if (ParseFile(Text, Asset, FileDoc, State.Error, true))
 		{
 			if (ValuesEqual(FileDoc, Capture(Asset)))
@@ -1495,7 +1488,7 @@ void UJsonDataAssetSyncSubsystem::OnAssetRenamed(const FAssetData& Asset, const 
 	Undone.Remove(OldPackage);
 
 	const FString OldPath = GetJsonPath(OldPackage);
-	FAssetDefaults Doc;
+	FAssetDocument Doc;
 	FString Error;
 	if (!LoadFile(OldPath, Doc, Error))
 	{

@@ -527,9 +527,9 @@ void SJsonSyncPanel::Refresh()
 				Item->Status = LOCTEXT("StatusError", "Cannot read the JSON");
 				Item->bProblem = true;
 			}
-			else if (View.ParentDiffers())
+			else if (View.ClassDiffers())
 			{
-				Item->Status = FText::Format(LOCTEXT("StatusParent", "{0} keys, class differs"), FText::AsNumber(View.Keys.Num()));
+				Item->Status = FText::Format(LOCTEXT("StatusClassDiffers", "{0} keys, class differs"), FText::AsNumber(View.Keys.Num()));
 				Item->bProblem = true;
 			}
 			else if (View.IsJsonOutOfDate())
@@ -591,8 +591,8 @@ void SJsonSyncPanel::RefreshKeys()
 	bSelectedHasBase = false;
 	bSelectedOutOfDate = false;
 	bSelectedClassChanged = false;
-	SelectedJsonParent.Reset();
-	SelectedAssetParent.Reset();
+	SelectedJsonClass.Reset();
+	SelectedAssetClass.Reset();
 
 	UJsonDataAssetSyncSubsystem::FPendingView View;
 	UJsonDataAssetSyncSubsystem* Owner = Subsystem.Get();
@@ -602,8 +602,8 @@ void SJsonSyncPanel::RefreshKeys()
 		bSelectedHasBase = View.bHasBase;
 		bSelectedOutOfDate = View.IsJsonOutOfDate();
 		bSelectedClassChanged = View.bClassChanged;
-		SelectedJsonParent = View.JsonParent;
-		SelectedAssetParent = View.AssetParent;
+		SelectedJsonClass = View.JsonClass;
+		SelectedAssetClass = View.AssetClass;
 
 		TMap<FString, FKeyChoice> OldChoices;
 		Choices.RemoveAndCopyValue(SelectedPackage, OldChoices);
@@ -740,10 +740,10 @@ FText SJsonSyncPanel::GetDetailText() const
 		return FText::Format(LOCTEXT("DetailError", "{0}\nThe JSON cannot be applied: {1}\nFix the file and press Refresh, or overwrite it with the asset's values."),
 			FText::FromString(SelectedPackage), FText::FromString(SelectedError));
 	}
-	if (!SelectedJsonParent.IsEmpty())
+	if (!SelectedJsonClass.IsEmpty())
 	{
-		return FText::Format(LOCTEXT("DetailParent", "{0}\nThe JSON was written for class {1}, but the asset's class is {2} (the asset was recreated, or one side is out of date). The JSON's values were relative to the other class's defaults, so keys it does not list may differ as well. Usually: All from Asset, then Apply."),
-			FText::FromString(SelectedPackage), FText::FromString(SelectedJsonParent), FText::FromString(SelectedAssetParent));
+		return FText::Format(LOCTEXT("DetailClassDiffers", "{0}\nThe JSON was written for class {1}, but the asset's class is {2} (the asset was recreated, or one side is out of date), so its values may not fit the asset's class. Usually: All from Asset, then Apply."),
+			FText::FromString(SelectedPackage), FText::FromString(SelectedJsonClass), FText::FromString(SelectedAssetClass));
 	}
 	if (bSelectedOutOfDate)
 	{

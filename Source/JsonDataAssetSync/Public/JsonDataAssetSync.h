@@ -14,21 +14,20 @@ namespace JsonDataAssetSync
 	 *
 	 * A snapshot: Capture writes every synced property, whole (Unreal property text, the Details-panel copy/paste format), whether
 	 * or not it equals the class default, so a JSON file does not depend on the class defaults. A key that is missing from a file
-	 * (one written by hand, by an older plugin version, or before the property was added) means the class default; see Complete.
+	 * (one written by hand, or before the property was added) means the class default; see Complete.
 	 */
-	struct JSONDATAASSETSYNC_API FAssetDefaults
+	struct JSONDATAASSETSYNC_API FAssetDocument
 	{
-		/** Written by ToJson. FromJson also reads OldestReadableSchema and later, whose files hold only the values that differ from the class defaults. */
+		/** Written by ToJson, and the only one FromJson reads. */
 		static constexpr int32 SchemaVersion = 3;
-		static constexpr int32 OldestReadableSchema = 2;
 
 		/** Package name, e.g. /Game/Features/Light/DA_Lamp. */
 		FString Asset;
 
 		/** Path of the asset's class, e.g. /Script/MyGame.LampData or /Game/Features/Light/BP_LampData.BP_LampData_C. */
-		FString Parent;
+		FString Class;
 
-		/** "values" (schema 2: "overrides.self"): property name -> value text. */
+		/** "values": property name -> value text. */
 		TMap<FString, FString> Values;
 	};
 
@@ -82,7 +81,7 @@ namespace JsonDataAssetSync
 	JSONDATAASSETSYNC_API bool GetPackageName(const FString& JsonRoot, const FString& JsonPath, FString& OutPackageName);
 
 	/** Reads every synced value of the data asset, each one whole. */
-	JSONDATAASSETSYNC_API FAssetDefaults Capture(UObject* Asset);
+	JSONDATAASSETSYNC_API FAssetDocument Capture(UObject* Asset);
 
 	/**
 	 * The document as Capture would write it for this asset, without parsing any value: a key of a renamed property (a core redirect)
@@ -90,7 +89,7 @@ namespace JsonDataAssetSync
 	 * lacks gets its class default. A key whose case differs from its property's name is kept as it is and reported as an error
 	 * (Apply refuses it). Warnings and errors go to OutIssues if given.
 	 */
-	JSONDATAASSETSYNC_API FAssetDefaults Complete(UObject* Asset, const FAssetDefaults& Doc, FApplyResult* OutIssues = nullptr);
+	JSONDATAASSETSYNC_API FAssetDocument Complete(UObject* Asset, const FAssetDocument& Doc, FApplyResult* OutIssues = nullptr);
 
 	/**
 	 * Hash of what the JSON files of a class's data assets depend on: the class's synced properties (names and types) and their class
@@ -99,15 +98,12 @@ namespace JsonDataAssetSync
 	JSONDATAASSETSYNC_API FString HashClassDefaults(const UClass* Class);
 
 	/** Deterministic JSON: fixed top-level order, sorted keys, two-space indent, LF line endings, trailing newline. */
-	JSONDATAASSETSYNC_API FString ToJson(const FAssetDefaults& Doc);
+	JSONDATAASSETSYNC_API FString ToJson(const FAssetDocument& Doc);
 
-	JSONDATAASSETSYNC_API bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError);
+	JSONDATAASSETSYNC_API bool FromJson(const FString& Json, FAssetDocument& OutDoc, FString& OutError);
 
-	/** Key -> value for every value in the document. */
-	JSONDATAASSETSYNC_API TMap<FString, FString> Flatten(const FAssetDefaults& Doc);
-
-	/** True if both documents hold the same values (the Asset and Parent fields are not compared). */
-	JSONDATAASSETSYNC_API bool ValuesEqual(const FAssetDefaults& A, const FAssetDefaults& B);
+	/** True if both documents hold the same values (the Asset and Class fields are not compared). */
+	JSONDATAASSETSYNC_API bool ValuesEqual(const FAssetDocument& A, const FAssetDocument& B);
 
 	/**
 	 * Makes the data asset's values match the document: keys in the document are set, synced properties it does not list are reset to
@@ -115,13 +111,10 @@ namespace JsonDataAssetSync
 	 * All values are validated first; on any error nothing is written. Does not mark modified or save. Wrap in an FScopedTransaction
 	 * in the editor.
 	 */
-	JSONDATAASSETSYNC_API FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc);
+	JSONDATAASSETSYNC_API FApplyResult Apply(UObject* Asset, const FAssetDocument& Doc);
 
-	/** Apply, then MarkModified if anything changed. Never saves. */
-	JSONDATAASSETSYNC_API FApplyResult Import(UObject* Asset, const FAssetDefaults& Doc);
-
-	/** Marks the asset's package dirty. */
-	JSONDATAASSETSYNC_API void MarkModified(UObject* Asset);
+	/** Apply, then marks the asset's package dirty if anything changed. Never saves. */
+	JSONDATAASSETSYNC_API FApplyResult Import(UObject* Asset, const FAssetDocument& Doc);
 
 	/**
 	 * Parses property text (the Details-panel copy/paste format) into Dest, strictly: the whole text must be read, and nothing may be
@@ -133,10 +126,10 @@ namespace JsonDataAssetSync
 	JSONDATAASSETSYNC_API FString NormalizeLineEndings(const FString& Text);
 
 	/** Loads and parses a JSON file. Returns false if it is missing or invalid (OutError is empty if it is missing). */
-	JSONDATAASSETSYNC_API bool LoadFile(const FString& Path, FAssetDefaults& OutDoc, FString& OutError);
+	JSONDATAASSETSYNC_API bool LoadFile(const FString& Path, FAssetDocument& OutDoc, FString& OutError);
 
 	/** Writes ToJson(Doc) as UTF-8 without BOM, only if it differs from the file (ignoring line endings). Returns false on write failure. */
-	JSONDATAASSETSYNC_API bool SaveFileIfChanged(const FString& Path, const FAssetDefaults& Doc, bool& bOutWritten);
+	JSONDATAASSETSYNC_API bool SaveFileIfChanged(const FString& Path, const FAssetDocument& Doc, bool& bOutWritten);
 
 	/** JSON files under the folder that mirrors Dir (e.g. /Game), as normalized paths, sorted. */
 	JSONDATAASSETSYNC_API TArray<FString> FindJsonFiles(const FString& JsonRoot, const FString& Dir);

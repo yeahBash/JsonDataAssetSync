@@ -48,32 +48,6 @@ Blueprints and Widget Blueprints are not synced.
 4. Write the JSON of the existing data assets once, with the commandlet's `-export` (see below), and commit the JSON folder
    (`<Project>/JsonDataAssetSync/` by default) alongside the assets.
 
-### Upgrading from JsonBlueprintSync
-
-The plugin used to be called JsonBlueprintSync and also synced Blueprints and Widget Blueprints. To upgrade, with the editor
-closed:
-
-1. Rename the plugin folder to `Plugins/JsonDataAssetSync/` (for a submodule, `git mv`) and the `.uproject` entry to
-   `JsonDataAssetSync`. Delete the plugin's old `Binaries/` and `Intermediate/` folders.
-2. Rename the JSON folder `JsonBlueprintSync/` to `JsonDataAssetSync/`, or keep it by setting `JsonDir=JsonBlueprintSync`.
-3. Move the settings in `Config/DefaultEditor.ini` from `[/Script/JsonBlueprintSync.JsonBlueprintSyncSettings]` to
-   `[/Script/JsonDataAssetSync.JsonDataAssetSyncSettings]`. The per-type modes (`Blueprints`, `WidgetBlueprints`, `DataAssets`)
-   are gone; there is one `Mode`.
-4. To keep the local sync state, rename `Saved/JsonBlueprintSync/` to `Saved/JsonDataAssetSync/` on each machine. Without it, the
-   first start compares every JSON file once and lists the changed ones with every key as a conflict.
-5. The console command is now `JsonDataAssetSync.Sync`, the commandlet `-run=JsonDataAssetSync` and the log category
-   `LogJsonDataAssetSync`.
-
-The JSON files of Blueprints and Widget Blueprints are no longer read. They are reported as JSON files without their data asset
-until you delete them.
-
-### Upgrading to format 3
-
-Files of format 2 (`"schema": 2`, with `overrides.self`), which list only the values that differ from the class defaults, are still
-read: a key they lack takes the class default. They are rewritten as format 3 when their asset is saved. To convert them all at
-once, which is best, run the commandlet with `-export` once after upgrading, with no class defaults changed since the last export,
-and commit the JSON folder. Until then, a format 2 file follows a class default change for the keys it lacks, as before.
-
 ### Prebuilt copy for Blueprint-only projects
 
 ```
@@ -125,7 +99,7 @@ One file per data asset, at `<JsonDir>/<package path>.json`. For example, `/Game
 {
   "schema": 3,
   "asset": "/Game/Features/Light/DA_Lamp",
-  "parent": "/Script/MyGame.LampData",
+  "class": "/Script/MyGame.LampData",
   "values": {
     "bStartOn": "True",
     "FlickerSpeed": "2.500000",
@@ -147,14 +121,12 @@ One file per data asset, at `<JsonDir>/<package path>.json`. For example, `/Game
   as Unreal property names are case-sensitive in the file.
 - **A renamed property** is found through its property redirect (`[CoreRedirects]` `PropertyRedirects` in the ini), with a
   warning: the value is applied to the new property, and saving the asset writes the new name.
-- **`parent`** is the class of the data asset. It is not applied. If it differs from the asset's class, the values in the file are
-  relative to other defaults. The editor then lists the asset as **class differs** and applies nothing automatically, and the
-  commandlet logs a warning.
+- **`class`** is the class of the data asset. It is not applied. If it differs from the asset's class, the values in the file may
+  not fit the asset. The editor then lists the asset as **class differs** and applies nothing automatically, and the commandlet
+  logs a warning.
 - Output is deterministic: sorted keys, two-space indent, LF line endings, trailing newline, no timestamps. Applying a file and
   writing it again gives the same bytes.
-- Files of format 2 are read (see [Upgrading to format 3](#upgrading-to-format-3)). Files of format 1 (`"schema": 1`, with a
-  `reset` list), and files with the older `defaults` and `scope` fields, are not read. Re-export them: save the asset, or run the
-  commandlet with `-export`.
+- Only format 3 is read. A file with another `schema` is reported and not applied.
 
 Applying a value does not change other assets: data assets have no children.
 
@@ -177,8 +149,8 @@ checked during Play In Editor; a notification says so.
 
 The start-up check (and `JsonDataAssetSync.Sync`) also looks for:
 
-- **a JSON file without its data asset**: the asset does not exist, or is not a data asset (e.g. a file left from an older version
-  of the plugin that synced Blueprints). Delete the file if the asset was deleted on purpose, or restore the asset.
+- **a JSON file without its data asset**: the asset does not exist, or is not a data asset. Delete the file if the asset was
+  deleted on purpose, or restore the asset.
 - **a data asset without its JSON file**, e.g. one added while the plugin was off, or before it was installed. Save the asset, or
   run the commandlet with `-export` once. To leave a folder out on purpose, add it to **Excluded Folders**.
 
@@ -338,7 +310,7 @@ UnrealEditor-Cmd.exe <Project>.uproject -run=JsonDataAssetSync -export|-import|-
 - `-import` applies every JSON file under `-dir` and saves the data assets it changed, whatever the mode. `-nosave` skips saving.
 - `-verify` exits with an error if any JSON file differs from its data asset, is missing, or has no asset. Use it in CI to catch
   assets that were changed without their JSON, and assets that took a new class default that was committed without them (see the
-  team rule in [Changes to the class](#changes-to-the-class)). A format 2 file fails it until it is exported again.
+  team rule in [Changes to the class](#changes-to-the-class)).
 - `-jsondir` overrides the `JsonDir` setting.
 - Data assets in excluded folders are skipped.
 

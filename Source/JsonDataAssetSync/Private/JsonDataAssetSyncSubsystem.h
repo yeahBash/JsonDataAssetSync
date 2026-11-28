@@ -54,14 +54,14 @@ public:
 		bool bHasBase = false;
 		/**
 		 * Set if the JSON names a different class than the asset has, e.g. after the asset was recreated with another class.
-		 * The JSON's values are then relative to other class defaults, so nothing is applied automatically.
+		 * The JSON's values may then not fit the asset's class, so nothing is applied automatically.
 		 */
-		FString JsonParent;
-		FString AssetParent;
+		FString JsonClass;
+		FString AssetClass;
 		/** Listed because the defaults of the asset's class changed: the asset took new defaults that its JSON does not have. */
 		bool bClassChanged = false;
 
-		bool ParentDiffers() const { return !JsonParent.IsEmpty(); }
+		bool ClassDiffers() const { return !JsonClass.IsEmpty(); }
 
 		/** The JSON has nothing of its own to apply: every key was changed in the asset (e.g. the .uasset was committed alone). */
 		bool IsJsonOutOfDate() const;
@@ -125,10 +125,10 @@ private:
 	struct FPending
 	{
 		/** Unset if the file cannot be parsed. */
-		TOptional<JsonDataAssetSync::FAssetDefaults> File;
+		TOptional<JsonDataAssetSync::FAssetDocument> File;
 		FString Error;
 		/** The asset as it was when the JSON change was detected. Unset if unknown. */
-		TOptional<JsonDataAssetSync::FAssetDefaults> Base;
+		TOptional<JsonDataAssetSync::FAssetDocument> Base;
 		/** Hash of the file that was compared, i.e. the one the user reviews. */
 		FString FileHash;
 		/** See FSyncEntry::bClassChanged. */
@@ -141,7 +141,7 @@ private:
 		/** Hash of the JSON as reviewed. If the file has another hash at the next save or sync, it changed after the review. */
 		FString FileHash;
 		/** The JSON as reviewed: the base if the file changes again before the save. Unset if unknown. */
-		TOptional<JsonDataAssetSync::FAssetDefaults> ReviewedFile;
+		TOptional<JsonDataAssetSync::FAssetDocument> ReviewedFile;
 		/** The pending state before the apply, restored if the apply is undone. Unset for Write JSON. */
 		TOptional<FPending> Before;
 		/** The apply transaction that changed this asset. Invalid if it changed nothing in this asset, for an automatic apply and for Write JSON. */
