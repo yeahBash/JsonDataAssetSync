@@ -12,6 +12,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
@@ -91,6 +92,9 @@ namespace JsonDataAssetSync::Tests
 			IFileManager::Get().DeleteDirectory(*FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir() / TEXT("JsonDataAssetSyncTests")), false, true);
 
 			GIsRunningUnattendedScript = SavedUnattendedScript;
+			// A class check that a save queued would run on the restored state.
+			FTSTicker::GetCoreTicker().RemoveTicker(Subsystem->ClassCheckTicker);
+			Subsystem->ClassCheckTicker.Reset();
 			Subsystem->Cache = MoveTemp(SavedCache);
 			Subsystem->Pending = MoveTemp(SavedPending);
 			Subsystem->Resolved = MoveTemp(SavedResolved);
@@ -152,14 +156,14 @@ namespace JsonDataAssetSync::Tests
 		{
 			FAssetDefaults Doc;
 			FString Error;
-			return LoadFile(GetJsonPath(Asset), Doc, Error) ? Doc.Self : TMap<FString, FString>();
+			return LoadFile(GetJsonPath(Asset), Doc, Error) ? Doc.Values : TMap<FString, FString>();
 		}
 
-		/** Writes the asset's JSON with these values, as a git pull or a teammate's edit would. */
+		/** Writes the asset's JSON with these values, as a git pull or a teammate's edit would. A key it lacks is the class default. */
 		bool WriteValues(UJsonDataAssetSyncTestAsset* Asset, const TMap<FString, FString>& Values) const
 		{
 			FAssetDefaults Doc = Capture(Asset);
-			Doc.Self = Values;
+			Doc.Values = Values;
 			return WriteText(Asset, ToJson(Doc));
 		}
 
@@ -169,6 +173,9 @@ namespace JsonDataAssetSync::Tests
 		}
 
 		void Sync() const { Subsystem->SyncFromJson(); }
+		void CheckClasses() const { Subsystem->RunClassCheck(); }
+		bool IsClassCheckQueued() const { return Subsystem->ClassCheckTicker.IsValid(); }
+		const FString* FindClassHash(const UClass* Class) const { return Subsystem->Cache.FindClassHash(Class->GetPathName()); }
 
 		bool IsPending(const UObject* Asset) const { return Subsystem->Pending.Contains(GetPackageName(Asset)); }
 
@@ -249,7 +256,7 @@ bool FJsonDataAssetSyncSubsystemSaveTest::RunTest(const FString&)
 	UJsonDataAssetSyncTestAsset* Asset = Scope.CreateAsset(TEXT("DA_Save"), 1.0);
 	TestTrue(TEXT("Saved"), Scope.Save(Asset));
 	TestEqual(TEXT("The save wrote the JSON"), Scope.ReadValues(Asset).FindRef(TEXT("Speed")), Speed1);
-	TestFalse(TEXT("A class default is not written"), Scope.ReadValues(Asset).Contains(TEXT("Count")));
+	TestEqual(TEXT("A class default is written too"), Scope.ReadValues(Asset).FindRef(TEXT("Count")), FString(TEXT("0")));
 	TestTrue(TEXT("The save is the last sync"), Scope.IsSynced(Asset));
 
 	Asset->Speed = 2.0;
@@ -444,6 +451,141 @@ bool FJsonDataAssetSyncSubsystemMissingTest::RunTest(const FString&)
 	TestNull(TEXT("Its entry is removed"), Scope.FindEntry(Gone));
 	TestFalse(TEXT("Not listed"), Scope.Subsystem->GetPendingPackages().Contains(Gone));
 	TestTrue(TEXT("The file is kept"), FPaths::FileExists(GonePath));
+	return true;
+}
+
+namespace JsonDataAssetSync::Tests
+{
+	/**
+	 * Changes the class default of Count, as a C++ change with Live Coding or a Blueprint compile would, and restores it. An asset
+	 * that is already loaded keeps its value; TakeNewDefault gives it the new one, as loading it from disk again would (its .uasset has
+	 * no Count, since it was the class default).
+	 */
+	struct FClassDefaultScope
+	{
+		explicit FClassDefaultScope(int32 Count)
+		{
+			UJsonDataAssetSyncTestAsset* Defaults = GetMutableDefault<UJsonDataAssetSyncTestAsset>();
+			Saved = Defaults->Count;
+			Defaults->Count = Count;
+		}
+		~FClassDefaultScope() { GetMutableDefault<UJsonDataAssetSyncTestAsset>()->Count = Saved; }
+
+		static void TakeNewDefault(UJsonDataAssetSyncTestAsset* Asset) { Asset->Count = GetDefault<UJsonDataAssetSyncTestAsset>()->Count; }
+
+	private:
+		int32 Saved = 0;
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FJsonDataAssetSyncSubsystemClassCheckTest, "JsonDataAssetSync.Subsystem.ClassCheck", SubsystemTestFlags)
+bool FJsonDataAssetSyncSubsystemClassCheckTest::RunTest(const FString&)
+{
+	FSubsystemScope Scope(*this, TEXT("ClassCheck"), EJsonSyncMode::Automatic);
+	if (!Scope.IsValid())
+	{
+		return false;
+	}
+	UJsonDataAssetSyncTestAsset* Asset = Scope.CreateAsset(TEXT("DA_Class"), 1.0);
+	UJsonDataAssetSyncTestAsset* Edited = Scope.CreateAsset(TEXT("DA_ClassEdited"), 1.0);
+	TestTrue(TEXT("Saved"), Scope.Save(Asset) && Scope.Save(Edited));
+	const FString Text = Scope.ReadJson(Asset);
+
+	// The first check only records the class.
+	Scope.CheckClasses();
+	const FString* Hash = Scope.FindClassHash(UJsonDataAssetSyncTestAsset::StaticClass());
+	TestTrue(TEXT("The class hash is recorded"), Hash && *Hash == HashClassDefaults(UJsonDataAssetSyncTestAsset::StaticClass()));
+	TestFalse(TEXT("Nothing listed"), Scope.IsPending(Asset) || Scope.IsPending(Edited));
+
+	// The class default of Count changes from 0 to 4; the assets take it. Edited also has an unsaved edit of Speed.
+	FClassDefaultScope NewDefault(4);
+	FClassDefaultScope::TakeNewDefault(Asset);
+	FClassDefaultScope::TakeNewDefault(Edited);
+	Edited->Speed = 2.0;
+	Edited->GetPackage()->MarkPackageDirty();
+	Scope.CheckClasses();
+
+	// The JSON's values win: Count goes back to 0, which is now stored in the .uasset, and the JSON stays as it was.
+	TestEqual(TEXT("The JSON's value is applied"), Asset->Count, 0);
+	TestFalse(TEXT("And saved"), Asset->GetPackage()->IsDirty());
+	TestEqual(TEXT("The JSON is unchanged"), Scope.ReadJson(Asset), Text);
+	TestTrue(TEXT("Recorded as the last sync"), Scope.IsSynced(Asset));
+	const FString* NewHash = Scope.FindClassHash(UJsonDataAssetSyncTestAsset::StaticClass());
+	TestTrue(TEXT("The new class hash is recorded"), NewHash && *NewHash == HashClassDefaults(UJsonDataAssetSyncTestAsset::StaticClass()));
+
+	// With unsaved edits it is unknown which values came from the class: listed with every difference a conflict, not applied.
+	TestTrue(TEXT("The edited asset is listed"), Scope.IsPending(Edited));
+	TestEqual(TEXT("Not applied"), Edited->Count, 4);
+	UJsonDataAssetSyncSubsystem::FPendingView View;
+	TestTrue(TEXT("View"), Scope.GetView(Edited, View));
+	TestTrue(TEXT("A class change"), View.bClassChanged);
+	TestFalse(TEXT("No base"), View.bHasBase);
+	TestEqual(TEXT("Every key a conflict"), FSubsystemScope::DescribeKeys(View), FString(TEXT("Count:Both,Speed:Both")));
+
+	// The hash is recorded: the next check does nothing.
+	Scope.CheckClasses();
+	TestEqual(TEXT("The next check changes nothing"), Asset->Count, 0);
+	TestTrue(TEXT("Still synced"), Scope.IsSynced(Asset));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FJsonDataAssetSyncSubsystemClassGuardTest, "JsonDataAssetSync.Subsystem.ClassGuard", SubsystemTestFlags)
+bool FJsonDataAssetSyncSubsystemClassGuardTest::RunTest(const FString&)
+{
+	FSubsystemScope Scope(*this, TEXT("ClassGuard"), EJsonSyncMode::Manual);
+	if (!Scope.IsValid())
+	{
+		return false;
+	}
+	AddExpectedMessagePlain(TEXT("did not write"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 3);
+	UJsonDataAssetSyncTestAsset* Listed = Scope.CreateAsset(TEXT("DA_Listed"), 1.0);
+	UJsonDataAssetSyncTestAsset* Saved = Scope.CreateAsset(TEXT("DA_SavedEarly"), 1.0);
+	TestTrue(TEXT("Saved"), Scope.Save(Listed) && Scope.Save(Saved));
+	Scope.CheckClasses();
+	const FString ListedText = Scope.ReadJson(Listed);
+	const FString SavedText = Scope.ReadJson(Saved);
+
+	FClassDefaultScope NewDefault(4);
+	FClassDefaultScope::TakeNewDefault(Listed);
+	FClassDefaultScope::TakeNewDefault(Saved);
+
+	// Saved before the class check has run (e.g. right after a Blueprint compile): the JSON is not written, the asset is listed without
+	// a base, and the check is queued.
+	TestTrue(TEXT("Saved with the new default"), Scope.Save(Saved));
+	TestEqual(TEXT("The JSON is not overwritten"), Scope.ReadJson(Saved), SavedText);
+	TestTrue(TEXT("Listed"), Scope.IsPending(Saved));
+	TestTrue(TEXT("The class check is queued"), Scope.IsClassCheckQueued());
+	UJsonDataAssetSyncSubsystem::FPendingView View;
+	TestTrue(TEXT("View"), Scope.GetView(Saved, View));
+	TestTrue(TEXT("A class change"), View.bClassChanged);
+	TestFalse(TEXT("No base"), View.bHasBase);
+	TestEqual(TEXT("A conflict"), FSubsystemScope::DescribeKeys(View), FString(TEXT("Count:Both")));
+
+	// Manual mode: the check lists the other asset with the JSON's values ticked, and applies nothing.
+	Scope.CheckClasses();
+	TestTrue(TEXT("Listed by the check"), Scope.IsPending(Listed));
+	TestEqual(TEXT("Not applied"), Listed->Count, 4);
+	TestTrue(TEXT("View of the listed asset"), Scope.GetView(Listed, View));
+	TestTrue(TEXT("A class change too"), View.bClassChanged);
+	TestTrue(TEXT("With a base"), View.bHasBase);
+	TestEqual(TEXT("The JSON's value is ticked"), FSubsystemScope::DescribeKeys(View), FString(TEXT("Count:Json")));
+	const FSyncEntry* Entry = Scope.FindEntry(Listed);
+	TestTrue(TEXT("The cache records the class change"), Entry && Entry->bPending && Entry->bClassChanged);
+
+	// Saving a listed asset does not write its new defaults over the JSON, though the JSON has no changes of its own.
+	Listed->GetPackage()->MarkPackageDirty();
+	TestTrue(TEXT("Saved while listed"), Scope.Save(Listed));
+	TestEqual(TEXT("The JSON is not overwritten either"), Scope.ReadJson(Listed), ListedText);
+	TestTrue(TEXT("Still listed"), Scope.IsPending(Listed));
+	TestTrue(TEXT("Saved again while listed"), Scope.Save(Saved));
+	TestEqual(TEXT("Nor the early-saved one's"), Scope.ReadJson(Saved), SavedText);
+
+	// Apply and Save: the old value is back and stored in the .uasset.
+	TestTrue(TEXT("Applied"), Scope.Subsystem->ApplyJson(FSubsystemScope::GetPackageName(Saved), { TEXT("Count") }, true));
+	TestEqual(TEXT("The JSON's value"), Saved->Count, 0);
+	TestFalse(TEXT("No longer listed"), Scope.IsPending(Saved));
+	TestTrue(TEXT("Recorded as the last sync"), Scope.IsSynced(Saved));
+	TestEqual(TEXT("The JSON is unchanged"), Scope.ReadJson(Saved), SavedText);
 	return true;
 }
 

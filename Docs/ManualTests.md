@@ -2,8 +2,9 @@
 
 A checklist for checking the plugin by hand in the editor and on the command line. The automated tests cover the library (capture,
 apply, format, merge, cache, missing pairs), the rules for choosing a base and for applying automatically, and the subsystem's main
-paths (write on save, Automatic and Manual sync, the save guard, an out-of-date JSON, missing files). They do not cover the start-up
-sync, undo and redo, rename and delete, the toasts, the JSON Sync tab or the commandlet. Those are covered here. For how things work and why, see
+paths (write on save, Automatic and Manual sync, the save guard, an out-of-date JSON, missing files, the class check and its save
+guard). They do not cover the start-up sync, the Blueprint compile and Live Coding triggers of the class check, undo and redo,
+rename and delete, the toasts, the JSON Sync tab or the commandlet. Those are covered here. For how things work and why, see
 [Internals.md](Internals.md).
 
 Each test has steps and the expected result. Tests marked **(known issue)** describe current behaviour that is a known weak spot.
@@ -36,7 +37,7 @@ Close the editor, or run them from a second shell while it is open (it is slower
 
 `-TestExit` quits once the tests have run. Do not add `Quit` to `-ExecCmds`: it runs before the tests, and the process hangs.
 
-Expected: 18 tests, each logging `Result={Success}`, and no `Result={Fail}`. The full log is in `Saved/Logs/<Project>.log`.
+Expected: 22 tests, each logging `Result={Success}`, and no `Result={Fail}`. The full log is in `Saved/Logs/<Project>.log`.
 To filter it: `Select-String -Path Saved\Logs\<Project>.log -Pattern "Result=\{"`.
 
 In the editor you can also run them from **Tools > Test Automation**: filter by `JsonDataAssetSync`, tick the group and press
@@ -85,19 +86,18 @@ Expected `.../DA_SyncItem.json`:
 
 ```json
 {
-  "schema": 2,
+  "schema": 3,
   "asset": "/Game/Developers/<you>/JsonSyncTest/DA_SyncItem",
   "parent": "/Game/Developers/<you>/JsonSyncTest/PDA_SyncItem.PDA_SyncItem_C",
-  "overrides": {
-    "self": {
-      "Damage": "10.000000",
-      "Label": "Sword"
-    }
+  "values": {
+    "Damage": "10.000000",
+    "Label": "Sword",
+    "Tint": "(R=0.000000,G=0.000000,B=0.000000,A=1.000000)"
   }
 }
 ```
 
-- Only changed values are present: no `Tint`.
+- Every value is present, also `Tint`, which still has the class default.
 - Keys are sorted case-sensitively.
 - The file uses LF line endings, two-space indent, a trailing newline and no BOM.
 - `cache.json` has the asset's hashes and no `pending`.
@@ -115,17 +115,17 @@ it is not editable on the asset.
 
 Expected: the file's modified time does not change, and `git status` shows nothing for it.
 
-**2.4 Resetting a value removes its key**
+**2.4 Resetting a value keeps its key**
 
 1. In `DA_SyncItem`, click the reset arrow next to `Label`. Save.
 
-Expected: `Label` is gone from `self`. Set it back to `Sword` and save.
+Expected: `Label` is still in `values`, with the class default `""`. Set it back to `Sword` and save.
 
 **2.5 Native data asset**
 
 1. In `IA_SyncTest`, set Value Type = Axis1D (float), or change any other property. Save.
 
-Expected: `IA_SyncTest.json` with `parent` `/Script/EnhancedInput.InputAction` and the changed values in `self`.
+Expected: `IA_SyncTest.json` with `parent` `/Script/EnhancedInput.InputAction` and every synced value in `values`.
 
 ## 3. Reviewing JSON changes (Manual mode)
 
@@ -228,8 +228,8 @@ Expected: Use switched to **JSON** before the apply. The value becomes 8.0.
 
 1. Delete the `Damage` line from the JSON (mind the commas). Refresh.
 
-Expected: the JSON value is `(default)` in grey and the key is Changed in JSON. After Apply, `Damage` shows the class default,
-with no reset arrow.
+Expected: the JSON value is the class default (`0.000000`) and the key is Changed in JSON. After Apply, `Damage` shows the class
+default, with no reset arrow. The next save of the asset writes the line back.
 
 **3.8 Keeping every asset value**
 
@@ -273,15 +273,16 @@ Expected:
 Expected: nothing is listed (the values are the same), and the cache records the new hash. The next save of the asset rewrites the
 file in canonical form.
 
-**3.13 Unknown key, kept from the asset**
+**3.13 Unknown key is skipped**
 
-1. Add `"Nope": "1"` to `overrides.self` in the JSON. Refresh.
+1. Add `"Nope": "1"` to `values` in the JSON. Refresh.
 
-Expected: `Nope` is listed (JSON `1`, Asset `(default)`).
+Expected: nothing is listed (the other values are the same), and the Output Log has the warning "Nope: unknown property; skipped".
+The next save of the asset writes the file without `Nope`.
 
-2. Click its asset value `(default)` (Use: Asset) and press **Apply**.
+2. Add `"Nope": "1"` again and also change `Damage`. Refresh.
 
-Expected: the asset is applied. Since nothing changed, the JSON is rewritten at once without `Nope`.
+Expected: only `Damage` is listed. Applying it logs the same warning.
 
 **3.14 JSON changes between Apply and Save**
 
@@ -392,16 +393,16 @@ attempted at once and fail with the same toast). After each one, restore the fil
 | # | Change in `DA_SyncItem.json` | Expected |
 |---|---|---|
 | 4.1 | `"Damage": "abc"` | Listed as a normal key. **Apply** shows "Cannot apply the JSON of DA_SyncItem; nothing was changed for them". The Output Log names the key. The asset stays listed. |
-| 4.2 | Add `"Nope": "1"` and leave it on JSON | Apply fails as in 4.1: "unknown property". |
+| 4.2 | Add `"Nope": "1"` and change `Damage` | Not a bad file: `Nope` is skipped with a warning and `Damage` is applied (3.13). |
 | 4.3 | Rename `Damage` to `damage` with a different value | Apply fails: "unknown property (did you mean 'Damage'?)". With the **same** value it is not listed at all (key comparison ignores case); the commandlet's `-verify` reports it (11.2). |
 | 4.4 | `"Tint": "(X=1)"` | Apply fails: the struct field is unknown. |
 | 4.5 | `"Damage": "2.0 extra"` | Apply fails: unexpected text after the value. |
-| 4.6 | `"Secret": "1"` | Apply fails: the variable is not instance editable, so it is not synced. |
+| 4.6 | `"Secret": "1"` and change `Damage` | Not a bad file either: `Secret` is skipped with the warning "property is not synced", as the variable is not instance editable, and `Damage` is applied. |
 | 4.7 | Remove a closing `}` | Status "Cannot read the JSON" (orange). The detail line shows the parse error. No keys are listed; only **Write JSON** is shown (with the "Discard the unreadable JSON" tooltip), and it works. |
-| 4.8 | `"schema": 1` | "Cannot read the JSON", and the error says the file is from an older version of the plugin. |
+| 4.8 | `"schema": 1` | "Cannot read the JSON", and the error says the file is from an older version of the plugin. With `"schema": 4`: "'schema' must be 3 (or 2, from an older version of the plugin)". |
 | 4.9 | `"Damage": 4` (a number) | "Cannot read the JSON": the value must be a string. |
 | 4.10 | Add a top-level field `"reset": []` | "Cannot read the JSON": unknown field. |
-| 4.11 | Add `"components": {}` inside `overrides` | "Cannot read the JSON": unknown field `overrides.components`. |
+| 4.11 | Add a top-level `"overrides": {}` (the format 2 field) | "Cannot read the JSON": unknown field `overrides`. |
 | 4.12 | Git conflict markers (`<<<<<<<`) in the file | "Cannot read the JSON". |
 
 **4.13 Wrong `asset` field (known issue)**
@@ -682,8 +683,8 @@ $Project = "$PWD\<Project>.uproject"
 
 1. Run with `-export`.
 
-Expected: exit code 0, and every synced data asset has a JSON file. No file is written for Blueprints or for assets in excluded
-folders. A second run changes nothing (`git status` is clean). JSON files without a synced asset are reported as warnings.
+Expected: exit code 0, and every synced data asset has a JSON file of format 3 with every synced value. No file is written for
+Blueprints or for assets in excluded folders. A second run changes nothing (`git status` is clean). JSON files without a synced asset are reported as warnings.
 
 **11.2 Verify**
 
@@ -697,7 +698,7 @@ Expected: exit code 1, and the log names the file.
 
 3. Restore the value but write it as `"2.5"` instead of `"2.500000"`.
 
-Expected: still exit code 1. `-verify` compares bytes. Re-export to fix it.
+Expected: still exit code 1. `-verify` compares bytes. Re-export to fix it. The same holds for a file that lacks a key.
 
 4. Delete one file, or add an orphan file (7.1).
 
@@ -729,6 +730,10 @@ Expected: the log reports the change, but no `.uasset` is modified on disk.
 
 Expected: exit code 1. Nothing is applied for that file. The other files are still applied.
 
+2. Add an unknown key (`"Nope": "1"`) to a file and change a value, then run `-import`.
+
+Expected: exit code 0. The log has the warning "Nope: unknown property; skipped", and the value is applied.
+
 **11.7 `-dir` and `-jsondir`**
 
 1. Run `-verify -dir=/Game/Developers/<you>/JsonSyncTest`.
@@ -744,6 +749,31 @@ Expected: the files are written under `<Project>/Saved/JsonExportTest/Game/...`.
 Expected: an error about the path. With no action, or with two actions, you also get an error.
 
 In Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`. Otherwise `-dir=/Game/...` becomes a Windows path and is rejected.
+
+**11.8 Upgrading from format 2**
+
+1. Rewrite `DA_SyncItem.json` by hand in format 2, with only the values that differ from the class defaults:
+
+   ```json
+   {
+     "schema": 2,
+     "asset": "/Game/Developers/<you>/JsonSyncTest/DA_SyncItem",
+     "parent": "/Game/Developers/<you>/JsonSyncTest/PDA_SyncItem.PDA_SyncItem_C",
+     "overrides": { "self": { "Damage": "10.000000", "Label": "Sword" } }
+   }
+   ```
+
+   (use the asset's current values). Start the editor.
+
+Expected: nothing is listed: the keys the file lacks take the class defaults, which equal the asset's values. Close the editor.
+
+2. Run `-verify`.
+
+Expected: exit code 1 for `DA_SyncItem.json`.
+
+3. Run `-export`, then `-verify`.
+
+Expected: the file is format 3 with every value, and `-verify` exits with 0.
 
 ## 12. `.uasset` changes and class changes
 
@@ -811,15 +841,99 @@ Expected:
 
 Expected: listed as "class differs"; nothing is applied automatically.
 
-**12.7 Class defaults changed**
+**12.7 Class default changed in a Blueprint class (Automatic)**
 
-1. Set `Damage` in `PDA_SyncItem` Class Defaults to the value `DA_SyncItem` overrides. Compile and save. Close the editor and run
-   `-verify`.
+1. In `DA_SyncItem`, reset `Tint` to the class default (black) and save. Note the JSON file and `"classes"` in `cache.json`: it has
+   an entry for `PDA_SyncItem_C`.
+2. In `PDA_SyncItem` Class Defaults, set `Tint` to red. **Compile** (no need to save).
 
-Expected: nothing is listed in the editor (the `.uasset` of `DA_SyncItem` did not change), but `-verify` fails for
-`DA_SyncItem.json`: its `Damage` is no longer an override. Saving `DA_SyncItem` removes the key. Set the default back.
+Expected:
 
-**12.8 Cache from an older plugin version**
+- `DA_SyncItem` took red from the class during the compile, and right after the compile it is given its JSON's black back and
+  saved: the toast "Applied JSON to DA_SyncItem automatically and saved it.", `Tint` is black, the asset is not dirty, and the
+  JSON file did not change.
+- The `.uasset` now stores black (its timestamp changed). The class's entry in `"classes"` has a new hash.
+- A new data asset of class `PDA_SyncItem` gets red.
+
+3. Press **Compile** again without changing anything.
+
+Expected: nothing happens (the hash is the same). Compiling any other Blueprint (e.g. an actor) does not run the check either: no
+`LogJsonDataAssetSync` lines.
+
+4. Set the default back to black and compile.
+
+Expected: nothing is listed (`DA_SyncItem` already holds black).
+
+**12.8 Class default changed in Manual mode**
+
+1. Switch to Manual. Repeat 12.7 steps 1 and 2.
+
+Expected:
+
+- `DA_SyncItem` is listed as "1 keys, class defaults changed", not applied. `Tint` is Changed in **JSON** (JSON black, Asset red),
+  Use JSON. The detail line says the class defaults changed and that applying the JSON keeps the values as they were.
+- Saving `DA_SyncItem` now (change `Label` first) shows "Saved DA_SyncItem, but did not write its JSON: the defaults of its class
+  changed, …", and the JSON keeps black.
+
+2. Press **Apply and Save**.
+
+Expected: `Tint` is black and saved; the asset leaves the list.
+
+3. Repeat step 1, then click the asset value (red) and press **Apply**, or press **Write JSON**.
+
+Expected: the JSON gets red; the asset leaves the list. Undo this, reset the class default, and switch back to Automatic.
+
+**12.9 Unsaved edits when the class changes**
+
+1. Change `Label` in `DA_SyncItem` without saving. Change `Tint` in `PDA_SyncItem` Class Defaults and compile.
+
+Expected: listed as "2 keys, class defaults changed" (orange) with both keys as **Conflict** (it is unknown which values came from
+the class), and not applied, even in Automatic mode. Choose, apply, and reset the class default.
+
+**12.10 Saved before the class check (save guard)**
+
+The check waits while Play In Editor runs, which makes room for a save before it.
+
+1. Start Play In Editor. Change `Tint` in `PDA_SyncItem` Class Defaults and compile. Change `Label` in `DA_SyncItem` and save it.
+
+Expected: the toast "Saved DA_SyncItem, but did not write its JSON: the defaults of its class changed, and the JSON's values must be
+reviewed first". The JSON file did not change. The asset is listed with every differing key a Conflict.
+
+2. Stop Play In Editor.
+
+Expected: the check runs; nothing new is applied for `DA_SyncItem` (it is already listed). Choose and apply, then reset the class
+default.
+
+**12.11 Property added and removed**
+
+1. Add a variable `Count` (Integer, Instance Editable) to `PDA_SyncItem` and compile.
+
+Expected: `DA_SyncItem.json` gets `"Count": "0"` without the asset being saved or listed (its values match; only the file's form
+was out of date).
+
+2. Delete the variable and compile.
+
+Expected: the key is removed from the JSON in the same way.
+
+**12.12 Class default changed in C++** (needs a C++ data asset class of your own with a synced asset)
+
+1. With the editor open, change the default of a synced property in the class's constructor and press Ctrl+Alt+F11 (Live Coding).
+
+Expected: as 12.7: the assets that had the old default get their JSON's value back and are saved (in Manual mode, listed as in
+12.8). A new asset gets the new default.
+
+2. Change it again with the editor closed, build, and start.
+
+Expected: the same at start-up. If Live Coding re-instancing is off (Editor Preferences > Live Coding > Enable Reinstancing), step 1
+changes nothing until the editor is restarted, and the start-up check then does it.
+
+**12.13 Class not recorded yet**
+
+1. Close the editor. In `cache.json`, delete the `"classes"` object. Start.
+
+Expected: nothing is listed, and `"classes"` is back with an entry per data asset class.
+
+**12.14 Cache from an older plugin version**
 
 1. Close the editor. In `cache.json`, delete the `"asset"` field of every entry. Start.
 

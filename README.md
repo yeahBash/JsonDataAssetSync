@@ -7,8 +7,9 @@ source of truth**: the `.uasset` follows it.
 - When the JSON files change on disk (e.g. after a `git pull`), the changes are applied to the assets, either automatically or key by
   key in the JSON Sync tab.
 
-`.uasset` files are binary, so this gives you diffs, code review and merges for data. Only values that differ from the class
-defaults are stored, so a file holds just what the asset itself sets.
+`.uasset` files are binary, so this gives you diffs, code review and merges for data. A file holds **every** value of its asset,
+also those that equal the class defaults, so changing a class default never changes what an existing asset holds: see
+[Changes to the class](#changes-to-the-class).
 
 Blueprints and Widget Blueprints are not synced.
 
@@ -66,6 +67,13 @@ closed:
 The JSON files of Blueprints and Widget Blueprints are no longer read. They are reported as JSON files without their data asset
 until you delete them.
 
+### Upgrading to format 3
+
+Files of format 2 (`"schema": 2`, with `overrides.self`), which list only the values that differ from the class defaults, are still
+read: a key they lack takes the class default. They are rewritten as format 3 when their asset is saved. To convert them all at
+once, which is best, run the commandlet with `-export` once after upgrading, with no class defaults changed since the last export,
+and commit the JSON folder. Until then, a format 2 file follows a class default change for the keys it lacks, as before.
+
 ### Prebuilt copy for Blueprint-only projects
 
 ```
@@ -115,11 +123,14 @@ One file per data asset, at `<JsonDir>/<package path>.json`. For example, `/Game
 
 ```json
 {
-  "schema": 2,
+  "schema": 3,
   "asset": "/Game/Features/Light/DA_Lamp",
   "parent": "/Script/MyGame.LampData",
-  "overrides": {
-    "self": { "bStartOn": "True", "FlickerSpeed": "2.5", "Tint": "(R=1.000000,G=0.800000,B=0.600000,A=1.000000)" }
+  "values": {
+    "bStartOn": "True",
+    "FlickerSpeed": "2.500000",
+    "Steps": "",
+    "Tint": "(R=1.000000,G=0.800000,B=0.600000,A=1.000000)"
   }
 }
 ```
@@ -127,20 +138,23 @@ One file per data asset, at `<JsonDir>/<package path>.json`. For example, `/Game
 - **Values are Unreal property text**: the same format as copy/paste in the Details panel, stored as JSON strings. Structs,
   enums, object references and soft paths round-trip exactly. A value that does not parse is reported as an error and nothing in
   that file is applied.
-- **`overrides.self`** holds every value the asset sets, i.e. every value that differs from its class defaults. A missing
-  `overrides` or `self` means that nothing is overridden. Any other field under `overrides` is an error.
-- **The file is complete: a missing key means the class default.** Deleting a line and applying the file resets that property to
-  the class's value.
-- **A struct lists only the fields that differ from the class default**, as Unreal saves it, e.g. `"(A=5.000000)"`. A missing
-  field takes the class default. Structs that Unreal saves as a unit (colours, vectors, rotators, quaternions) list every field.
-  Arrays, sets and maps are replaced whole.
+- **`values`** holds every synced property of the asset, whether or not it equals the class default: the file is a snapshot.
+  Structs list every field; arrays, sets and maps are written and replaced whole. An empty array is `""`.
+- **A missing key means the class default**, e.g. in a file written by hand or before the property existed. Deleting a line and
+  applying the file resets that property to the class's value; saving the asset writes the line back.
+- **A key that is not a synced property** (the property was removed, or is not editable on the asset) is skipped with a warning,
+  and the rest of the file is applied. Saving the asset drops the key. A key that differs from a property only in case is an error,
+  as Unreal property names are case-sensitive in the file.
+- **A renamed property** is found through its property redirect (`[CoreRedirects]` `PropertyRedirects` in the ini), with a
+  warning: the value is applied to the new property, and saving the asset writes the new name.
 - **`parent`** is the class of the data asset. It is not applied. If it differs from the asset's class, the values in the file are
   relative to other defaults. The editor then lists the asset as **class differs** and applies nothing automatically, and the
   commandlet logs a warning.
 - Output is deterministic: sorted keys, two-space indent, LF line endings, trailing newline, no timestamps. Applying a file and
   writing it again gives the same bytes.
-- Files from version 1 of the format (`"schema": 1`, with a `reset` list), and files with the older `defaults` and `scope` fields
-  instead of `overrides`, are not read. Re-export them: save the asset, or run the commandlet with `-export`.
+- Files of format 2 are read (see [Upgrading to format 3](#upgrading-to-format-3)). Files of format 1 (`"schema": 1`, with a
+  `reset` list), and files with the older `defaults` and `scope` fields, are not read. Re-export them: save the asset, or run the
+  commandlet with `-export`.
 
 Applying a value does not change other assets: data assets have no children.
 
@@ -151,7 +165,8 @@ Applying a value does not change other assets: data assets have no children.
 | Event | What happens |
 |---|---|
 | Editor start (asset registry loaded) | Data assets whose JSON file or `.uasset` changed since the last sync are compared with their JSON. In Automatic mode, JSON changes without conflicts are applied and saved. The rest are listed, and a notification offers **Review** (opens the JSON Sync tab) or **Later**. Missing pairs are reported (see below). |
-| Data asset saved | Its JSON file is written. **Exception:** if the JSON has changes that are not reviewed yet, the file is left alone and a notification says so. The asset stays in the JSON Sync tab until you apply it there. A JSON that is only out of date (the asset changed, the JSON did not) is written as usual. |
+| Data asset saved | Its JSON file is written. **Exception:** if the JSON has changes that are not reviewed yet, the file is left alone and a notification says so. The asset stays in the JSON Sync tab until you apply it there. A JSON that is only out of date (the asset changed, the JSON did not) is written as usual. The same exception applies when the asset's class defaults changed and the class check has not run yet: see [Changes to the class](#changes-to-the-class). |
+| Data asset class changed: Live Coding (or a hot reload), or a data asset Blueprint class compiled | The class check runs: see [Changes to the class](#changes-to-the-class). |
 | Data asset renamed | The JSON file moves with it. |
 | Data asset deleted | The JSON file is deleted. |
 
@@ -179,7 +194,8 @@ Problems are shown as notifications, not only in the Output Log (category `LogJs
 - A JSON file cannot be written, or cannot be deleted when its asset is renamed or deleted.
 - An asset is renamed but its JSON cannot be read, so the file is not moved.
 - An apply is undone (the asset is listed again).
-- An asset is saved but its JSON is not written, because it has unreviewed changes or changed again after you reviewed it.
+- An asset is saved but its JSON is not written, because it has unreviewed changes, changed again after you reviewed it, or its
+  class defaults changed.
 
 ### The JSON Sync tab
 
@@ -193,6 +209,9 @@ assets are listed; its tooltip names them. The top list shows the assets whose J
   was saved while the plugin was off. The JSON is the source of truth, so this is never fixed automatically. Choose one:
   - **Write JSON** keeps the asset's values: it writes them to the JSON file. Saving the asset does the same.
   - **Apply JSON** reverts the asset to the JSON: every listed key gets its JSON value, as one undo step. The asset is not saved.
+- **N keys, class defaults changed**: the defaults of the asset's class changed and the asset took the new ones, but its JSON
+  still has the values it had (see [Changes to the class](#changes-to-the-class)). In Automatic mode these are applied and saved,
+  unless the asset had unsaved changes: then every key is a conflict.
 - **N keys, class differs**: the JSON names another class than the asset has. The JSON's values were relative to the other
   class's defaults. Usually **All from Asset**, then **Apply**, is right.
 - **Cannot read the JSON**: the only action is **Write JSON**, which writes the asset's values to the file. Or fix the file and
@@ -208,7 +227,7 @@ one is dimmed. Selected rows are highlighted only while several are selected (fo
 | **Asset** | Only the asset changed (e.g. you edited it but have not saved yet). | Asset |
 | **Conflict** (orange) | Both sides changed, or there is no record of what the asset was before, so the plugin cannot tell. | nothing: **Choose** |
 
-`(default)` means the key is not set on that side, so it has the class default.
+`(default)` means that side has no value for the key, so it takes the class default. Files hold every value, so this is rare.
 
 To choose the value a key uses:
 
@@ -250,25 +269,45 @@ There is no base, so every differing key shows as **Conflict**, when:
 - the asset had unsaved changes when the file changed, or
 - the JSON changed and names another class than the asset has, or
 - the plugin has never synced the asset before, or
-- the asset was saved while its JSON had unreviewed changes (unless you had just applied it: see Apply above).
+- the asset was saved while its JSON had unreviewed changes (unless you had just applied it: see Apply above), or before the
+  class check had run after a class change.
 
-**Changes to the class.** A JSON file lists only what its asset overrides, so changing a class default (in C++ or in the data
-asset's Blueprint class) leaves the JSON correct: the values the asset does not set follow the class. Its JSON goes out of date
-without its `.uasset` changing only when:
+### Changes to the class
 
-- the class default now equals the value the asset overrides. The key is no longer an override, but the file lists it until the
-  asset is saved. Applying it changes nothing.
-- the class removes or renames a property that the asset overrides. The file names a key that no longer exists, so applying it
-  reports an error and applies nothing in that file.
+A `.uasset` stores only the values that differ from the class defaults, and the rest come from the class. So when a class default
+changes (in C++, or in a data asset's Blueprint class), every existing asset that had the old default takes the new one, though
+neither its `.uasset` nor its JSON changed. The JSON holds every value and is the source of truth, so **the JSON wins: a class
+default change reaches only new assets.** Existing assets are given their JSON's values back, which stores those values in their
+`.uasset` files.
 
-Nothing detects these, because the `.uasset` does not change. Saving the asset fixes its file; `-verify` reports them.
+The plugin notices the change by comparing each class's defaults with a hash it recorded (see Local state). This **class check**
+runs:
+
+- at editor start and on Refresh (or `JsonDataAssetSync.Sync`), for every data asset class that has synced assets;
+- after Live Coding (or a hot reload) has patched C++ code;
+- after a data asset Blueprint class is compiled. Compiling other Blueprints does not run it.
+
+When a class's hash differs, each of its assets is compared with its JSON, and those that differ are listed as **class defaults
+changed**, with the JSON's values ticked. In Automatic mode they are applied and saved; in Manual mode you apply them in the JSON
+Sync tab. To give an asset the new default instead, take the asset's value there (or **Write JSON**). A class seen for the first
+time is only recorded. An asset is left to the start-up check instead when its JSON or its `.uasset` changed since the last sync,
+or when it is already listed.
+
+If an asset is saved after its class changed but before the check has run, its JSON is not written: the asset is listed with every
+key as a conflict, and the check runs next.
+
+**Team rule:** whoever changes a class default commits the re-saved `.uasset` files of its assets with the change (their JSON
+files do not change). Otherwise each teammate's editor re-applies and re-saves them on its own. To change the default of existing
+assets as well, change their JSON files (or the assets, which writes them) in the same commit. `-verify` in CI catches an asset
+whose `.uasset` and JSON disagree.
 
 ### Local state
 
 Sync state is kept in `Saved/JsonDataAssetSync/`, which is local and should not be committed. `cache.json` stores, per asset, the
-hash of the JSON and the package's saved hash as of the last sync, and whether the asset is waiting for review. An asset whose two
-hashes both match is skipped without loading it; the package hash comes from the asset registry. Deleting the folder is safe: on the
-next start every file is compared again, without a base.
+hash of the JSON and the package's saved hash as of the last sync, and whether the asset is waiting for review (and why). An asset
+whose two hashes both match is skipped without loading it; the package hash comes from the asset registry. It also stores, per data
+asset class, a hash of the class defaults at the last class check. Deleting the folder is safe: on the next start every file is
+compared again, without a base, and every class is recorded again.
 
 ## Settings
 
@@ -298,7 +337,8 @@ UnrealEditor-Cmd.exe <Project>.uproject -run=JsonDataAssetSync -export|-import|-
 - `-export` writes JSON for every synced data asset under `-dir` (default `/Game`), and warns about JSON files without their asset.
 - `-import` applies every JSON file under `-dir` and saves the data assets it changed, whatever the mode. `-nosave` skips saving.
 - `-verify` exits with an error if any JSON file differs from its data asset, is missing, or has no asset. Use it in CI to catch
-  assets that were changed without their JSON.
+  assets that were changed without their JSON, and assets that took a new class default that was committed without them (see the
+  team rule in [Changes to the class](#changes-to-the-class)). A format 2 file fails it until it is exported again.
 - `-jsondir` overrides the `JsonDir` setting.
 - Data assets in excluded folders are skipped.
 
@@ -334,7 +374,8 @@ UnrealEditor-Cmd.exe <Project>.uproject -ExecCmds="Automation RunTests JsonDataA
 ```
 
 They cover the library, the subsystem's decision rules (which base to use, when Automatic mode applies on its own, missing
-pairs) and its main paths (write on save, Automatic and Manual sync, the save guard, an out-of-date JSON, missing files). They
+pairs) and its main paths (write on save, Automatic and Manual sync, the save guard, an out-of-date JSON, missing files, the class
+check and its save guard). They
 create and delete test assets under `/Game/JsonDataAssetSyncTests`, so run them headless. The JSON Sync tab, undo and redo, rename
 and delete and the commandlet are not covered. [Docs/ManualTests.md](Docs/ManualTests.md)
 is a step-by-step checklist for those.

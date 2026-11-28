@@ -100,6 +100,8 @@ private:
 	FString SelectedError;
 	bool bSelectedHasBase = false;
 	bool bSelectedOutOfDate = false;
+	/** Listed because the defaults of the asset's class changed. */
+	bool bSelectedClassChanged = false;
 	/** Set if the JSON was written for another class than the asset has. */
 	FString SelectedJsonParent;
 	FString SelectedAssetParent;

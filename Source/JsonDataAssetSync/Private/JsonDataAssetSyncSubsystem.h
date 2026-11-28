@@ -11,7 +11,10 @@
 #include "JsonDataAssetSyncSubsystem.generated.h"
 
 class SNotificationItem;
+class UBlueprint;
+class UClass;
 class UPackage;
+enum class EReloadCompleteReason;
 class FObjectPostSaveContext;
 struct FAssetData;
 
@@ -55,6 +58,8 @@ public:
 		 */
 		FString JsonParent;
 		FString AssetParent;
+		/** Listed because the defaults of the asset's class changed: the asset took new defaults that its JSON does not have. */
+		bool bClassChanged = false;
 
 		bool ParentDiffers() const { return !JsonParent.IsEmpty(); }
 
@@ -126,6 +131,8 @@ private:
 		TOptional<JsonDataAssetSync::FAssetDefaults> Base;
 		/** Hash of the file that was compared, i.e. the one the user reviews. */
 		FString FileHash;
+		/** See FSyncEntry::bClassChanged. */
+		bool bClassChanged = false;
 	};
 
 	/** An asset whose pending state was resolved (an apply, manual or automatic, or Write JSON) but that has not been saved since. */
@@ -143,10 +150,34 @@ private:
 
 	/**
 	 * Compares a JSON file with its asset and records it as matching or pending. Returns true if it became pending.
-	 * bAssetChanged: the package's saved hash differs from the one recorded at the last sync.
+	 * bAssetChanged: the package's saved hash differs from the one recorded at the last sync. bClassChanged: the class defaults
+	 * changed since then (from the class check).
 	 */
-	bool Detect(const FString& PackageName, const FString& Text, const FString& FileHash, bool bAssetChanged,
+	bool Detect(const FString& PackageName, const FString& Text, const FString& FileHash, bool bAssetChanged, bool bClassChanged,
 		TArray<FString>& OutErrors);
+
+	/**
+	 * The class check: for each data asset class with synced assets, compares HashClassDefaults with the hash recorded at the last
+	 * check. A class without a recorded hash is only recorded. When it differs, each of the class's assets whose JSON and .uasset are
+	 * unchanged since the last sync and that is not pending is compared with its JSON: one that differs (it took new defaults) is
+	 * listed with the asset as the base, so the JSON's values win; one that matches gets its JSON rewritten if only the file's form
+	 * is out of date (e.g. a new property's key is missing). The hash is recorded once every asset of the class was checked.
+	 * Adds the listed packages to OutListed.
+	 */
+	void CheckClasses(TArray<FString>& OutListed, TArray<FString>& OutErrors);
+
+	/** Runs the class check on the next tick, when no Play In Editor session is running and the asset registry has loaded. */
+	void QueueClassCheck();
+	void RunClassCheck();
+
+	/** Whether the class's defaults differ from the hash recorded at the last class check (false if none is recorded). */
+	bool HasClassChanged(const UClass* Class) const;
+
+	/** Automatic mode: applies and saves those of the pending packages whose JSON changes do not conflict. */
+	void AutoApply(const TArray<FString>& Packages);
+
+	/** Logs errors of a sync and shows one toast for them. */
+	static void ReportErrors(const TArray<FString>& Errors);
 
 	/** Whether the JSON file on disk is the one recorded at the last sync, i.e. it has no changes of its own. */
 	bool IsJsonUnchanged(const FString& PackageName) const;
@@ -180,7 +211,16 @@ private:
 	/** Records the asset as pending, with State.Base as its stored base (none if unset). */
 	void MarkPending(const FString& PackageName, FPending&& State);
 	void ShowPendingNotification();
-	void NotifySaveSkipped(const FString& PackageName, bool bChangedAfterReview = false);
+	enum class ESaveSkipped : uint8
+	{
+		/** The JSON has changes that are not reviewed. */
+		Unreviewed,
+		/** The JSON changed again after it was reviewed. */
+		ChangedAfterReview,
+		/** The class defaults changed, and the asset may hold new defaults that its JSON does not have. */
+		ClassChanged,
+	};
+	void NotifySaveSkipped(const FString& PackageName, ESaveSkipped Reason = ESaveSkipped::Unreviewed);
 	/** Logs JSON files without their data asset and data assets without their JSON, and shows one notification. */
 	void ReportMissingPairs();
 
@@ -189,6 +229,9 @@ private:
 	void OnAssetRenamed(const FAssetData& Asset, const FString& OldObjectPath);
 	void OnAssetRemoved(const FAssetData& Asset);
 	bool ProcessRemovals(float DeltaTime);
+	void OnBlueprintPreCompile(UBlueprint* Blueprint);
+	void OnBlueprintCompiled();
+	void OnReloadComplete(EReloadCompleteReason Reason);
 
 	FString GetJsonRoot() const;
 	FString GetJsonPath(const FString& PackageName) const;
@@ -227,9 +270,16 @@ private:
 
 	TWeakPtr<SNotificationItem> PendingNotification;
 
+	/** A data asset class Blueprint is being compiled: the class check runs when the compile has finished. */
+	bool bDataAssetClassCompiling = false;
+	FTSTicker::FDelegateHandle ClassCheckTicker;
+
 	FDelegateHandle FilesLoadedHandle;
 	FDelegateHandle PackageSavedHandle;
 	FDelegateHandle AssetRenamedHandle;
 	FDelegateHandle AssetRemovedHandle;
+	FDelegateHandle BlueprintPreCompileHandle;
+	FDelegateHandle BlueprintCompiledHandle;
+	FDelegateHandle ReloadCompleteHandle;
 	IConsoleObject* SyncCommand = nullptr;
 };

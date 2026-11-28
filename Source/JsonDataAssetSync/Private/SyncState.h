@@ -20,6 +20,12 @@ namespace JsonDataAssetSync
 
 		/** The file has changes waiting in the JSON Sync tab. Saving the asset does not write its JSON until they are resolved. */
 		bool bPending = false;
+
+		/**
+		 * Pending because the class defaults changed, not the JSON: the asset took new defaults that its JSON does not have. Saving the
+		 * asset must not write them over the JSON, even though the JSON has no changes of its own. Only meaningful with bPending.
+		 */
+		bool bClassChanged = false;
 	};
 
 	/** Which side changed a key that differs between the JSON file and the asset. */
@@ -37,9 +43,9 @@ namespace JsonDataAssetSync
 	{
 		/** Property name. */
 		FString Key;
-		/** Unset if the key is not in the JSON: the class default. */
+		/** Unset if the JSON does not have the key. */
 		TOptional<FString> JsonValue;
-		/** Unset if the asset does not override the key: the class default. */
+		/** Unset if the asset does not have the key, e.g. a key of the wrong case in the JSON. */
 		TOptional<FString> AssetValue;
 		EKeyChange Change = EKeyChange::Both;
 
@@ -79,6 +85,11 @@ namespace JsonDataAssetSync
 		bool bAssetDirty = false;
 		/** The JSON names a different class than the asset has, so its values are relative to other class defaults. */
 		bool bParentDiffers = false;
+		/**
+		 * The defaults of the asset's class changed since the last sync. If neither the JSON nor the .uasset changed, the asset's
+		 * differences came from the class: the JSON's values win.
+		 */
+		bool bClassChanged = false;
 	};
 
 	EBaseSource ChooseBase(const FBaseInputs& In);
@@ -89,12 +100,12 @@ namespace JsonDataAssetSync
 	 */
 	bool CanAutoApply(bool bHasBase, bool bParentDiffers, const TArray<FKeyDiff>& Keys);
 
-	/** Current with the given keys taken from Source. A key that Source does not list is removed, i.e. reset to the class default. */
+	/** Current with the given keys taken from Source. A key that Source does not list is removed, which Apply resets to the class default. */
 	FAssetDefaults TakeKeys(const FAssetDefaults& Current, const FAssetDefaults& Source, const TArray<FString>& Keys);
 
 	/**
 	 * Local sync state per package, plus the base documents of pending assets. Lives in Saved/, never committed.
-	 *   <Dir>/cache.json             package -> FSyncEntry
+	 *   <Dir>/cache.json             package -> FSyncEntry, and class path -> HashClassDefaults at the last class check
 	 *   <Dir>/Base/<Package>.json    the asset as it was when its pending JSON change was detected
 	 */
 	class FSyncCache
@@ -117,6 +128,10 @@ namespace JsonDataAssetSync
 		int32 Num() const { return Entries.Num(); }
 		TArray<FString> GetPendingPackages() const;
 
+		/** The class's HashClassDefaults when its assets were last checked; null if never. */
+		const FString* FindClassHash(const FString& ClassPath) const { return ClassHashes.Find(ClassPath); }
+		void SetClassHash(const FString& ClassPath, const FString& Hash) { ClassHashes.Add(ClassPath, Hash); }
+
 		bool SaveBase(const FString& PackageName, const FAssetDefaults& Base) const;
 		bool LoadBase(const FString& PackageName, FAssetDefaults& OutBase) const;
 		void DeleteBase(const FString& PackageName) const;
@@ -126,5 +141,6 @@ namespace JsonDataAssetSync
 
 		FString Dir;
 		TMap<FString, FSyncEntry> Entries;
+		TMap<FString, FString> ClassHashes;
 	};
 }
