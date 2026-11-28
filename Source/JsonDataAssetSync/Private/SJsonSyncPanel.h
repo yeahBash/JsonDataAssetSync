@@ -80,6 +80,7 @@ private:
 	bool CanApply() const;
 
 	FReply OnRefreshClicked();
+	FReply OnWriteMissingClicked();
 	FReply OnApplyClicked(bool bSave);
 	FReply OnOverwriteClicked();
 	/** An asset that changed while its JSON did not: every key from the JSON. */

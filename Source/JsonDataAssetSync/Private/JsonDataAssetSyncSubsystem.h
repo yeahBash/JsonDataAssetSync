@@ -98,6 +98,12 @@ public:
 	/** Writes the asset's current values to its JSON file, discarding the JSON's changes. Resolves the pending state. */
 	bool OverwriteJson(const FString& PackageName);
 
+	/**
+	 * Writes the JSON of every synced data asset that has no JSON file (the console command JsonDataAssetSync.WriteMissing). An
+	 * existing file is never touched. An asset with unsaved changes is skipped: saving it writes its JSON. Shows one toast.
+	 */
+	void WriteMissingJson();
+
 	/** Broadcast when the pending list changes. */
 	FSimpleMulticastDelegate OnPendingChanged;
 
@@ -208,6 +214,9 @@ private:
 	/** Writes the asset's JSON file and, if the asset is saved, records the sync. Returns false if the file cannot be written. */
 	bool WriteJson(UObject* Asset);
 
+	/** WriteMissingJson for these packages: those that have a JSON file or are pending are skipped. */
+	void WriteMissingJson(const TArray<FString>& Packages);
+
 	/** Records the asset as pending, with State.Base as its stored base (none if unset). */
 	void MarkPending(const FString& PackageName, FPending&& State);
 	void ShowPendingNotification();
@@ -282,4 +291,5 @@ private:
 	FDelegateHandle BlueprintCompiledHandle;
 	FDelegateHandle ReloadCompleteHandle;
 	IConsoleObject* SyncCommand = nullptr;
+	IConsoleObject* WriteMissingCommand = nullptr;
 };

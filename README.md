@@ -45,7 +45,8 @@ Blueprints and Widget Blueprints are not synced.
 
    Files are compared byte for byte, and CRLF checkouts on Windows would otherwise show every file as changed.
 
-4. Write the JSON of the existing data assets once, with the commandlet's `-export` (see below), and commit the JSON folder
+4. Write the JSON of the existing data assets once: in the editor, **Write Missing JSON** in **Window > JSON Sync** (or on the
+   toast that lists the data assets without JSON), or the commandlet's `-export` (see below). Commit the JSON folder
    (`<Project>/JsonDataAssetSync/` by default) alongside the assets.
 
 ### Prebuilt copy for Blueprint-only projects
@@ -151,10 +152,15 @@ The start-up check (and `JsonDataAssetSync.Sync`) also looks for:
 
 - **a JSON file without its data asset**: the asset does not exist, or is not a data asset. Delete the file if the asset was
   deleted on purpose, or restore the asset.
-- **a data asset without its JSON file**, e.g. one added while the plugin was off, or before it was installed. Save the asset, or
-  run the commandlet with `-export` once. To leave a folder out on purpose, add it to **Excluded Folders**.
+- **a data asset without its JSON file**, e.g. one added while the plugin was off, or before it was installed. Click **Write
+  Missing JSON** (on the notification, or in **Window > JSON Sync**), or save the asset. To leave a folder out on purpose, add it to
+  **Excluded Folders**.
 
-Each one is logged as a warning with its fix, and one notification gives the counts. Nothing is changed.
+Each one is logged as a warning with its fix, and one notification gives the counts. Nothing is changed until you act.
+
+**Write Missing JSON** (also the console command `JsonDataAssetSync.WriteMissing`) writes the JSON of every data asset that has
+none, from the saved asset, and records it as synced. It never touches an existing JSON file. A data asset with unsaved changes is
+skipped (saving it writes its JSON), and so is one listed in the JSON Sync tab. A notification says what was written.
 
 ### Notifications
 
