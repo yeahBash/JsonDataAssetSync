@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 
 class FProperty;
+class UClass;
 class UObject;
 struct FAssetData;
 
@@ -11,12 +12,15 @@ namespace JsonDataAssetSync
 	/**
 	 * In-memory form of one data asset's JSON file.
 	 *
-	 * Values are Unreal property text (the Details-panel copy/paste format), diffed against the asset's archetype, the class defaults.
-	 * The document is complete: a key that is missing means the class default.
+	 * A snapshot: Capture writes every synced property, whole (Unreal property text, the Details-panel copy/paste format), whether
+	 * or not it equals the class default, so a JSON file does not depend on the class defaults. A key that is missing from a file
+	 * (one written by hand, by an older plugin version, or before the property was added) means the class default; see Complete.
 	 */
 	struct JSONDATAASSETSYNC_API FAssetDefaults
 	{
-		static constexpr int32 SchemaVersion = 2;
+		/** Written by ToJson. FromJson also reads OldestReadableSchema and later, whose files hold only the values that differ from the class defaults. */
+		static constexpr int32 SchemaVersion = 3;
+		static constexpr int32 OldestReadableSchema = 2;
 
 		/** Package name, e.g. /Game/Features/Light/DA_Lamp. */
 		FString Asset;
@@ -24,8 +28,8 @@ namespace JsonDataAssetSync
 		/** Path of the asset's class, e.g. /Script/MyGame.LampData or /Game/Features/Light/BP_LampData.BP_LampData_C. */
 		FString Parent;
 
-		/** "overrides.self": property name -> value text. */
-		TMap<FString, FString> Self;
+		/** "values" (schema 2: "overrides.self"): property name -> value text. */
+		TMap<FString, FString> Values;
 	};
 
 	struct JSONDATAASSETSYNC_API FApplyResult
@@ -77,8 +81,22 @@ namespace JsonDataAssetSync
 	/** Inverse of GetJsonPath. Returns false if the file is not under JsonRoot or is not a .json file. */
 	JSONDATAASSETSYNC_API bool GetPackageName(const FString& JsonRoot, const FString& JsonPath, FString& OutPackageName);
 
-	/** Reads the data asset's current values. */
+	/** Reads every synced value of the data asset, each one whole. */
 	JSONDATAASSETSYNC_API FAssetDefaults Capture(UObject* Asset);
+
+	/**
+	 * The document as Capture would write it for this asset, without parsing any value: a key of a renamed property (a core redirect)
+	 * gets the new name, an unknown key or one that is not synced is dropped with a warning, and a synced property the document
+	 * lacks gets its class default. A key whose case differs from its property's name is kept as it is and reported as an error
+	 * (Apply refuses it). Warnings and errors go to OutIssues if given.
+	 */
+	JSONDATAASSETSYNC_API FAssetDefaults Complete(UObject* Asset, const FAssetDefaults& Doc, FApplyResult* OutIssues = nullptr);
+
+	/**
+	 * Hash of what the JSON files of a class's data assets depend on: the class's synced properties (names and types) and their class
+	 * defaults. It changes when a default is changed, or a synced property is added, removed or retyped, also in a parent class.
+	 */
+	JSONDATAASSETSYNC_API FString HashClassDefaults(const UClass* Class);
 
 	/** Deterministic JSON: fixed top-level order, sorted keys, two-space indent, LF line endings, trailing newline. */
 	JSONDATAASSETSYNC_API FString ToJson(const FAssetDefaults& Doc);
@@ -92,9 +110,10 @@ namespace JsonDataAssetSync
 	JSONDATAASSETSYNC_API bool ValuesEqual(const FAssetDefaults& A, const FAssetDefaults& B);
 
 	/**
-	 * Makes the data asset's values match the document: keys in the document are set, values the asset overrides that the document
-	 * does not list are reset to the class default. All values are validated first; on any error nothing is written.
-	 * Does not mark modified or save. Wrap in an FScopedTransaction in the editor.
+	 * Makes the data asset's values match the document: keys in the document are set, synced properties it does not list are reset to
+	 * the class default. Keys are resolved as Complete does: unknown keys are skipped with a warning, renamed properties are followed.
+	 * All values are validated first; on any error nothing is written. Does not mark modified or save. Wrap in an FScopedTransaction
+	 * in the editor.
 	 */
 	JSONDATAASSETSYNC_API FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc);
 

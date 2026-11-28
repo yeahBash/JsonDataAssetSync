@@ -18,6 +18,7 @@
 #include "Misc/StringOutputDevice.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "UObject/CoreRedirects.h"
 #include "UObject/Package.h"
 #include "UObject/SoftObjectPath.h"
 #include "UObject/UnrealType.h"
@@ -102,16 +103,56 @@ namespace
 		TUniquePtr<FValueBuffer> Fallback;
 	};
 
-	/** Finds a property by exact name. Sets OutError if it is missing or not synced. */
-	const FProperty* FindSyncedProperty(const UClass* Class, const FString& Name, FString& OutError)
+	/** The whole value as property text, not diffed against anything, so that it does not depend on the class defaults. */
+	FString ExportWhole(const FProperty* Property, const void* Value, const UObject* Owner)
 	{
-		const FProperty* Property = Class ? FindFProperty<FProperty>(Class, FName(*Name)) : nullptr;
+		FString Text;
+		Property->ExportTextItem_Direct(Text, Value, nullptr, const_cast<UObject*>(Owner), PPF_None);
+		return Text;
+	}
+
+	/** The synced properties of the class, its parents' included, sorted by name. */
+	TArray<const FProperty*> GetSyncedProperties(const UClass* Class)
+	{
+		TArray<const FProperty*> Properties;
+		for (TFieldIterator<FProperty> It(Class); It; ++It)
+		{
+			if (IsSyncable(*It))
+			{
+				Properties.Add(*It);
+			}
+		}
+		Properties.Sort([](const FProperty& A, const FProperty& B) { return A.GetName().Compare(B.GetName(), ESearchCase::CaseSensitive) < 0; });
+		return Properties;
+	}
+
+	/**
+	 * Finds the property a document key names. A key that is not a property name is looked up in the property redirects
+	 * (CoreRedirects) of the class and its parents, so that a renamed property keeps its value. Sets OutError if there is no such
+	 * property or it is not synced (bOutSkip: the key can be skipped), or if the key's case differs from the name (an error).
+	 */
+	const FProperty* FindSyncedProperty(const UClass* Class, const FString& Key, bool& bOutRenamed, bool& bOutSkip, FString& OutError)
+	{
+		bOutRenamed = false;
+		bOutSkip = false;
+		const FProperty* Property = Class ? FindFProperty<FProperty>(Class, FName(*Key)) : nullptr;
+		for (const UStruct* Struct = Class; Struct && !Property; Struct = Struct->GetSuperStruct())
+		{
+			const FCoreRedirectObjectName OldName(FName(*Key), Struct->GetFName(), Struct->GetOutermost()->GetFName());
+			const FCoreRedirectObjectName NewName = FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Property, OldName);
+			if (NewName.ObjectName != OldName.ObjectName)
+			{
+				Property = FindFProperty<FProperty>(Class, NewName.ObjectName);
+				bOutRenamed = Property != nullptr;
+			}
+		}
 		if (!Property)
 		{
 			OutError = TEXT("unknown property");
+			bOutSkip = true;
 			return nullptr;
 		}
-		if (!EqualsExact(Property->GetName(), Name))
+		if (!bOutRenamed && !EqualsExact(Property->GetName(), Key))
 		{
 			OutError = FString::Printf(TEXT("unknown property (did you mean '%s'?)"), *Property->GetName());
 			return nullptr;
@@ -119,9 +160,52 @@ namespace
 		if (!IsSyncable(Property))
 		{
 			OutError = TEXT("property is not synced (not editable on the asset, or transient or instanced)");
+			bOutSkip = true;
 			return nullptr;
 		}
 		return Property;
+	}
+
+	/**
+	 * The document's values by property name (see Complete): renamed properties under their new name, unknown keys and keys that are
+	 * not synced left out with a warning, keys of the wrong case kept as they are with an error.
+	 */
+	TMap<FString, FString> ResolveValues(const UClass* Class, const FAssetDefaults& Doc, FApplyResult& Issues)
+	{
+		TMap<FString, FString> Values;
+		for (const FString& Key : SortedKeys(Doc.Values))
+		{
+			const FString& Text = Doc.Values.FindChecked(Key);
+			bool bRenamed = false;
+			bool bSkip = false;
+			FString Error;
+			const FProperty* Property = FindSyncedProperty(Class, Key, bRenamed, bSkip, Error);
+			if (!Property)
+			{
+				if (bSkip)
+				{
+					Issues.Warnings.Add(FString::Printf(TEXT("%s: %s; skipped"), *Key, *Error));
+				}
+				else
+				{
+					Issues.Errors.Add(FString::Printf(TEXT("%s: %s"), *Key, *Error));
+					Values.Add(Key, Text);
+				}
+				continue;
+			}
+			const FString Name = Property->GetName();
+			if (bRenamed)
+			{
+				if (Doc.Values.Contains(Name))
+				{
+					Issues.Warnings.Add(FString::Printf(TEXT("%s: the property is now called %s, which the JSON also has; skipped"), *Key, *Name));
+					continue;
+				}
+				Issues.Warnings.Add(FString::Printf(TEXT("%s: the property is now called %s; save the asset to write the new name"), *Key, *Name));
+			}
+			Values.Add(Name, Text);
+		}
+		return Values;
 	}
 }
 
@@ -166,18 +250,12 @@ namespace
 		TUniquePtr<FValueBuffer> Value;
 	};
 
-	/** Validates one key and parses its value onto a copy of the class default. Text is null to reset the key to the class default. */
-	void PrepareWrite(const FString& Key, const FString* Text, UObject* Asset, const UObject* Baseline, FApplyResult& Result,
+	/** Parses one value onto a copy of the class default. Text is null to reset the property to the class default. */
+	void PrepareWrite(const FProperty* Property, const FString* Text, UObject* Asset, const UObject* Baseline, FApplyResult& Result,
 		TArray<FPendingWrite>& Writes)
 	{
+		const FString Key = Property->GetName();
 		FString Error;
-		const FProperty* Property = FindSyncedProperty(Asset->GetClass(), Key, Error);
-		if (!Property)
-		{
-			Result.Errors.Add(FString::Printf(TEXT("%s: %s"), *Key, *Error));
-			return;
-		}
-
 		FPendingWrite Write;
 		Write.Key = Key;
 		Write.Property = Property;
@@ -251,7 +329,7 @@ namespace
 		Out += TEXT("}");
 	}
 
-	/** Path of a field for error messages, e.g. "overrides.self". */
+	/** Path of a field for error messages, e.g. "overrides.self" (schema 2). */
 	FString FieldPath(const FString& Parent, const FString& Name)
 	{
 		return Parent.IsEmpty() ? Name : Parent + TEXT(".") + Name;
@@ -482,25 +560,53 @@ FAssetDefaults Capture(UObject* Asset)
 	FAssetDefaults Doc;
 	Doc.Asset = Asset->GetPackage()->GetName();
 	Doc.Parent = Asset->GetClass()->GetPathName();
-	const UObject* Baseline = Asset->GetArchetype();
-	for (TFieldIterator<FProperty> It(Asset->GetClass()); It; ++It)
+	for (const FProperty* Property : GetSyncedProperties(Asset->GetClass()))
 	{
-		const FProperty* Property = *It;
-		if (!IsSyncable(Property))
-		{
-			continue;
-		}
-		const void* Value = Property->ContainerPtrToValuePtr<void>(Asset);
-		const FBaselineValue Base(Property, Baseline);
-		if (Property->Identical(Value, Base.Get(), PPF_None))
-		{
-			continue;
-		}
-		FString Text;
-		Property->ExportTextItem_Direct(Text, Value, Base.Get(), Asset, PPF_None);
-		Doc.Self.Add(Property->GetName(), MoveTemp(Text));
+		Doc.Values.Add(Property->GetName(), ExportWhole(Property, Property->ContainerPtrToValuePtr<void>(Asset), Asset));
 	}
 	return Doc;
+}
+
+FAssetDefaults Complete(UObject* Asset, const FAssetDefaults& Doc, FApplyResult* OutIssues)
+{
+	FApplyResult Issues;
+	FAssetDefaults Result;
+	Result.Asset = Doc.Asset;
+	Result.Parent = Doc.Parent;
+	Result.Values = ResolveValues(Asset->GetClass(), Doc, Issues);
+	const UObject* Baseline = Asset->GetArchetype();
+	for (const FProperty* Property : GetSyncedProperties(Asset->GetClass()))
+	{
+		if (!Result.Values.Contains(Property->GetName()))
+		{
+			const FBaselineValue Base(Property, Baseline);
+			Result.Values.Add(Property->GetName(), ExportWhole(Property, Base.Get(), Asset));
+		}
+	}
+	if (OutIssues)
+	{
+		OutIssues->Warnings.Append(Issues.Warnings);
+		OutIssues->Errors.Append(Issues.Errors);
+	}
+	return Result;
+}
+
+FString HashClassDefaults(const UClass* Class)
+{
+	if (!Class)
+	{
+		return FString();
+	}
+	const UObject* Defaults = Class->GetDefaultObject();
+	FString Text;
+	for (const FProperty* Property : GetSyncedProperties(Class))
+	{
+		FString ExtendedType;
+		const FString Type = Property->GetCPPType(&ExtendedType);
+		Text += FString::Printf(TEXT("%s %s%s = %s\n"), *Property->GetName(), *Type, *ExtendedType,
+			*ExportWhole(Property, Property->ContainerPtrToValuePtr<void>(Defaults), Defaults));
+	}
+	return HashText(Text);
 }
 
 FString ToJson(const FAssetDefaults& Doc)
@@ -512,9 +618,9 @@ FString ToJson(const FAssetDefaults& Doc)
 	AppendQuoted(Out, Doc.Asset);
 	Out += TEXT(",\n  \"parent\": ");
 	AppendQuoted(Out, Doc.Parent);
-	Out += TEXT(",\n  \"overrides\": {\n    \"self\": ");
-	AppendStringMap(Out, Doc.Self, 2);
-	Out += TEXT("\n  }\n}\n");
+	Out += TEXT(",\n  \"values\": ");
+	AppendStringMap(Out, Doc.Values, 1);
+	Out += TEXT("\n}\n");
 	return Out;
 }
 
@@ -532,16 +638,19 @@ bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError)
 
 	// Schema first, so that an old file gets a useful message rather than "unknown field".
 	int32 Schema = 0;
-	if (!Root->TryGetNumberField(TEXT("schema"), Schema) || Schema != FAssetDefaults::SchemaVersion)
+	if (!Root->TryGetNumberField(TEXT("schema"), Schema) || Schema < FAssetDefaults::OldestReadableSchema || Schema > FAssetDefaults::SchemaVersion)
 	{
-		OutError = Schema > 0 && Schema < FAssetDefaults::SchemaVersion
+		OutError = Schema > 0 && Schema < FAssetDefaults::OldestReadableSchema
 			? FString::Printf(TEXT("schema %d is from an older version of the plugin; re-export the file (save the asset, or run -run=JsonDataAssetSync -export)"), Schema)
-			: FString::Printf(TEXT("'schema' must be %d"), FAssetDefaults::SchemaVersion);
+			: FString::Printf(TEXT("'schema' must be %d (or %d, from an older version of the plugin)"), FAssetDefaults::SchemaVersion,
+				FAssetDefaults::OldestReadableSchema);
 		return false;
 	}
 
-	static const TSet<FString> KnownFields = { TEXT("schema"), TEXT("asset"), TEXT("parent"), TEXT("overrides") };
-	if (!CheckKnownFields(*Root, FString(), KnownFields, OutError))
+	const bool bSchema2 = Schema == 2;
+	static const TSet<FString> KnownFields = { TEXT("schema"), TEXT("asset"), TEXT("parent"), TEXT("values") };
+	static const TSet<FString> KnownFields2 = { TEXT("schema"), TEXT("asset"), TEXT("parent"), TEXT("overrides") };
+	if (!CheckKnownFields(*Root, FString(), bSchema2 ? KnownFields2 : KnownFields, OutError))
 	{
 		return false;
 	}
@@ -552,7 +661,16 @@ bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError)
 	}
 	Root->TryGetStringField(TEXT("parent"), OutDoc.Parent);
 
-	// A missing "overrides" or "self" means that nothing differs from the class defaults.
+	if (!bSchema2)
+	{
+		// A missing "values" means that every value is the class default.
+		TSharedPtr<FJsonObject> Values;
+		return GetObjectField(*Root, FString(), TEXT("values"), Values, OutError)
+			&& (!Values.IsValid() || ReadStringMap(*Values, TEXT("values"), OutDoc.Values, OutError));
+	}
+
+	// Schema 2 held only what differs from the class defaults, under "overrides.self". A missing "overrides" or "self" means that
+	// nothing differs.
 	TSharedPtr<FJsonObject> Overrides;
 	if (!GetObjectField(*Root, FString(), TEXT("overrides"), Overrides, OutError))
 	{
@@ -571,23 +689,23 @@ bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError)
 
 	TSharedPtr<FJsonObject> Self;
 	return GetObjectField(*Overrides, OverridesPath, TEXT("self"), Self, OutError)
-		&& (!Self.IsValid() || ReadStringMap(*Self, FieldPath(OverridesPath, TEXT("self")), OutDoc.Self, OutError));
+		&& (!Self.IsValid() || ReadStringMap(*Self, FieldPath(OverridesPath, TEXT("self")), OutDoc.Values, OutError));
 }
 
 TMap<FString, FString> Flatten(const FAssetDefaults& Doc)
 {
-	return Doc.Self;
+	return Doc.Values;
 }
 
 bool ValuesEqual(const FAssetDefaults& A, const FAssetDefaults& B)
 {
-	if (A.Self.Num() != B.Self.Num())
+	if (A.Values.Num() != B.Values.Num())
 	{
 		return false;
 	}
-	for (const TPair<FString, FString>& Pair : A.Self)
+	for (const TPair<FString, FString>& Pair : A.Values)
 	{
-		const FString* Other = B.Self.Find(Pair.Key);
+		const FString* Other = B.Values.Find(Pair.Key);
 		if (!Other || !EqualsExact(*Other, Pair.Value))
 		{
 			return false;
@@ -612,26 +730,24 @@ FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc)
 		return Result;
 	}
 
-	// The document is a full snapshot: what it does not list goes back to the class default. Current says what the asset overrides now.
-	const FAssetDefaults Current = Capture(Asset);
-	if (!Doc.Parent.IsEmpty() && !EqualsExact(Doc.Parent, Current.Parent))
+	const FString AssetClass = Asset->GetClass()->GetPathName();
+	if (!Doc.Parent.IsEmpty() && !EqualsExact(Doc.Parent, AssetClass))
 	{
-		Result.Warnings.Add(FString::Printf(TEXT("class differs: JSON has %s, the asset has %s"), *Doc.Parent, *Current.Parent));
+		Result.Warnings.Add(FString::Printf(TEXT("class differs: JSON has %s, the asset has %s"), *Doc.Parent, *AssetClass));
 	}
 
-	// Pass 1: validate everything and parse the values. Nothing is written if anything is wrong.
+	// Pass 1: validate everything and parse the values. Nothing is written if anything is wrong. The document is a snapshot: a
+	// synced property it does not list goes back to the class default.
+	const TMap<FString, FString> Values = ResolveValues(Asset->GetClass(), Doc, Result);
+	if (Result.HasErrors())
+	{
+		return Result;
+	}
 	const UObject* Baseline = Asset->GetArchetype();
 	TArray<FPendingWrite> Writes;
-	for (const FString& Key : SortedKeys(Doc.Self))
+	for (const FProperty* Property : GetSyncedProperties(Asset->GetClass()))
 	{
-		PrepareWrite(Key, &Doc.Self.FindChecked(Key), Asset, Baseline, Result, Writes);
-	}
-	for (const FString& Key : SortedKeys(Current.Self))
-	{
-		if (!Doc.Self.Contains(Key))
-		{
-			PrepareWrite(Key, nullptr, Asset, Baseline, Result, Writes);
-		}
+		PrepareWrite(Property, Values.Find(Property->GetName()), Asset, Baseline, Result, Writes);
 	}
 	if (Result.HasErrors())
 	{

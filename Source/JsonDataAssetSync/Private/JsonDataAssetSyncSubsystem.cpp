@@ -1,11 +1,14 @@
 #include "JsonDataAssetSyncSubsystem.h"
 
+#include "AssetRegistry/ARFilter.h"
 #include "AssetRegistry/AssetData.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "JsonDataAssetSyncModule.h"
 #include "JsonDataAssetSyncSettings.h"
 #include "Editor.h"
 #include "Editor/Transactor.h"
+#include "Engine/Blueprint.h"
+#include "Engine/DataAsset.h"
 #include "FileHelpers.h"
 #include "Framework/Docking/TabManager.h"
 #include "Framework/Notifications/NotificationManager.h"
@@ -20,6 +23,7 @@
 #include "Styling/AppStyle.h"
 #include "UObject/ObjectSaveContext.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectGlobals.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(JsonDataAssetSyncSubsystem)
@@ -120,6 +124,88 @@ namespace
 	{
 		return !File.Parent.IsEmpty() && !File.Parent.Equals(Current.Parent, ESearchCase::CaseSensitive);
 	}
+
+	/**
+	 * Parses a JSON file and completes it for the asset (see Complete), so that it compares with Capture key by key: keys it lacks get
+	 * the class default, renamed properties their new name. bLog: logs what Complete reported, e.g. skipped unknown keys.
+	 */
+	bool ParseFile(const FString& Text, UObject* Asset, FAssetDefaults& OutDoc, FString& OutError, bool bLog = false)
+	{
+		FAssetDefaults Doc;
+		if (!FromJson(Text, Doc, OutError))
+		{
+			return false;
+		}
+		if (!Asset)
+		{
+			OutDoc = MoveTemp(Doc);
+			return true;
+		}
+		FApplyResult Issues;
+		OutDoc = Complete(Asset, Doc, &Issues);
+		if (bLog)
+		{
+			for (const FString& Issue : Issues.Warnings)
+			{
+				UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: %s"), *Doc.Asset, *Issue);
+			}
+			for (const FString& Issue : Issues.Errors)
+			{
+				UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: %s"), *Doc.Asset, *Issue);
+			}
+		}
+		return true;
+	}
+
+	/** The package's main asset if it is loaded. */
+	UObject* FindLoadedAsset(const FString& PackageName)
+	{
+		return FindObject<UObject>(nullptr, *(PackageName + TEXT(".") + FPackageName::GetShortName(PackageName)));
+	}
+
+	/** The data asset classes of the synced assets that the cache knows, each with those assets' package names (sorted). */
+	TMap<FString, TArray<FString>> FindSyncedClasses(const FSyncCache& Cache)
+	{
+		TMap<FString, TArray<FString>> Classes;
+		FARFilter Filter;
+		Filter.ClassPaths.Add(UDataAsset::StaticClass()->GetClassPathName());
+		Filter.bRecursiveClasses = true;
+		for (const FString& Root : GetSyncedRoots())
+		{
+			Filter.PackagePaths.Add(FName(*Root));
+		}
+		Filter.bRecursivePaths = true;
+		TArray<FAssetData> Assets;
+		IAssetRegistry::GetChecked().GetAssets(Filter, Assets);
+		for (const FAssetData& Asset : Assets)
+		{
+			const FString PackageName = Asset.PackageName.ToString();
+			if (Asset.AssetName.ToString() == FPackageName::GetShortName(PackageName) && IsSyncedPackage(PackageName) && Cache.Find(PackageName))
+			{
+				Classes.FindOrAdd(Asset.AssetClassPath.ToString()).Add(PackageName);
+			}
+		}
+		for (TPair<FString, TArray<FString>>& Pair : Classes)
+		{
+			Pair.Value.Sort();
+		}
+		return Classes;
+	}
+
+	/** The class, loaded if it is a Blueprint class that is not in memory yet. Null if it no longer exists. */
+	UClass* LoadDataAssetClass(const FString& ClassPath)
+	{
+		if (UClass* Class = FindObject<UClass>(nullptr, *ClassPath))
+		{
+			return Class;
+		}
+		const FString PackageName = FPackageName::ObjectPathToPackageName(ClassPath);
+		if (FPackageName::IsScriptPackage(PackageName) || !FPackageName::DoesPackageExist(PackageName))
+		{
+			return nullptr;
+		}
+		return LoadObject<UClass>(nullptr, *ClassPath);
+	}
 }
 
 bool UJsonDataAssetSyncSubsystem::FPendingView::IsJsonOutOfDate() const
@@ -166,7 +252,12 @@ void UJsonDataAssetSyncSubsystem::Initialize(FSubsystemCollectionBase& Collectio
 	if (GEditor)
 	{
 		GEditor->RegisterForUndo(this);
+		// A data asset class Blueprint whose defaults changed: its assets took the new defaults, which the class check undoes.
+		BlueprintPreCompileHandle = GEditor->OnBlueprintPreCompile().AddUObject(this, &UJsonDataAssetSyncSubsystem::OnBlueprintPreCompile);
+		BlueprintCompiledHandle = GEditor->OnBlueprintCompiled().AddUObject(this, &UJsonDataAssetSyncSubsystem::OnBlueprintCompiled);
 	}
+	// Live Coding (or a hot reload) may have changed the defaults of a C++ class.
+	ReloadCompleteHandle = FCoreUObjectDelegates::ReloadCompleteDelegate.AddUObject(this, &UJsonDataAssetSyncSubsystem::OnReloadComplete);
 
 	SyncCommand = IConsoleManager::Get().RegisterConsoleCommand(
 		TEXT("JsonDataAssetSync.Sync"),
@@ -186,6 +277,8 @@ void UJsonDataAssetSyncSubsystem::Deinitialize()
 		Registry->OnAssetRemoved().Remove(AssetRemovedHandle);
 	}
 	FTSTicker::GetCoreTicker().RemoveTicker(RemovalTicker);
+	FTSTicker::GetCoreTicker().RemoveTicker(ClassCheckTicker);
+	FCoreUObjectDelegates::ReloadCompleteDelegate.Remove(ReloadCompleteHandle);
 	if (SyncCommand)
 	{
 		IConsoleManager::Get().UnregisterConsoleObject(SyncCommand);
@@ -194,6 +287,8 @@ void UJsonDataAssetSyncSubsystem::Deinitialize()
 	if (GEditor)
 	{
 		GEditor->UnregisterForUndo(this);
+		GEditor->OnBlueprintPreCompile().Remove(BlueprintPreCompileHandle);
+		GEditor->OnBlueprintCompiled().Remove(BlueprintCompiledHandle);
 	}
 	CloseNotification(PendingNotification);
 	Super::Deinitialize();
@@ -468,7 +563,7 @@ void UJsonDataAssetSyncSubsystem::SyncFromJson()
 		}
 		else
 		{
-			bPending = Detect(PackageName, Text, FileHash, bAssetChanged, Errors);
+			bPending = Detect(PackageName, Text, FileHash, bAssetChanged, false, Errors);
 		}
 		if (!bPending)
 		{
@@ -491,9 +586,27 @@ void UJsonDataAssetSyncSubsystem::SyncFromJson()
 			Pending.Remove(PackageName);
 		}
 	}
-	SaveCache();
 	UE_LOG(LogJsonDataAssetSync, Log, TEXT("Checked %d changed JSON files, %d differ from their asset"), Checked, Pending.Num());
 
+	// After the JSON files: an asset that they listed is left to them.
+	TArray<FString> ClassListed;
+	CheckClasses(ClassListed, Errors);
+	if (bAutomatic)
+	{
+		ToAutoApply.Append(ClassListed);
+	}
+	SaveCache();
+
+	ReportErrors(Errors);
+	ReportMissingPairs();
+	AutoApply(ToAutoApply);
+
+	ShowPendingNotification();
+	OnPendingChanged.Broadcast();
+}
+
+void UJsonDataAssetSyncSubsystem::ReportErrors(const TArray<FString>& Errors)
+{
 	for (const FString& Error : Errors)
 	{
 		UE_LOG(LogJsonDataAssetSync, Error, TEXT("%s"), *Error);
@@ -503,12 +616,13 @@ void UJsonDataAssetSyncSubsystem::SyncFromJson()
 		Notify(FText::Format(LOCTEXT("SyncErrors", "JSON Sync: {0} JSON files could not be checked. See the Output Log (LogJsonDataAssetSync)."),
 			FText::AsNumber(Errors.Num())), ENotice::Error);
 	}
-	ReportMissingPairs();
+}
 
-	// Automatic: apply what only the JSON changed. Conflicts, a different class and a JSON that is only out of date stay in the
-	// list for the user.
+void UJsonDataAssetSyncSubsystem::AutoApply(const TArray<FString>& Packages)
+{
+	// Apply what only the JSON changed. Conflicts, a different class and a JSON that is only out of date stay in the list for the user.
 	TArray<TPair<FString, TArray<FString>>> Requests;
-	for (const FString& PackageName : ToAutoApply)
+	for (const FString& PackageName : Packages)
 	{
 		FPendingView View;
 		if (!GetPendingView(PackageName, View) || !View.Error.IsEmpty() || !CanAutoApply(View.bHasBase, View.ParentDiffers(), View.Keys))
@@ -546,24 +660,158 @@ void UJsonDataAssetSyncSubsystem::SyncFromJson()
 	{
 		ApplyBatch(Requests, true, true);
 	}
+}
 
+bool UJsonDataAssetSyncSubsystem::HasClassChanged(const UClass* Class) const
+{
+	const FString* Stored = Class ? Cache.FindClassHash(Class->GetPathName()) : nullptr;
+	return Stored && *Stored != HashClassDefaults(Class);
+}
+
+void UJsonDataAssetSyncSubsystem::CheckClasses(TArray<FString>& OutListed, TArray<FString>& OutErrors)
+{
+	for (const TPair<FString, TArray<FString>>& Pair : FindSyncedClasses(Cache))
+	{
+		const FString& ClassPath = Pair.Key;
+		const UClass* Class = LoadDataAssetClass(ClassPath);
+		if (!Class)
+		{
+			// The class is gone: its assets cannot be loaded either, which the JSON check reports.
+			continue;
+		}
+		const FString Hash = HashClassDefaults(Class);
+		const FString* Stored = Cache.FindClassHash(ClassPath);
+		if (Stored && *Stored == Hash)
+		{
+			continue;
+		}
+		if (!Stored)
+		{
+			// Not checked before (e.g. the first start with this plugin version): what the assets hold now is the starting point.
+			Cache.SetClassHash(ClassPath, Hash);
+			continue;
+		}
+		UE_LOG(LogJsonDataAssetSync, Display, TEXT("The defaults of %s changed; comparing its %d synced data assets with their JSON"), *ClassPath,
+			Pair.Value.Num());
+
+		bool bAllChecked = true;
+		int32 Listed = 0;
+		for (const FString& PackageName : Pair.Value)
+		{
+			const FSyncEntry* Entry = Cache.Find(PackageName);
+			if (!Entry || Entry->bPending || Pending.Contains(PackageName) || Resolved.Contains(PackageName))
+			{
+				// Listed already, or reviewed and not saved yet: the user's decision stands.
+				continue;
+			}
+			FString Text;
+			const FString FileHash = ReadJsonHash(GetJsonPath(PackageName), Text);
+			if (FileHash.IsEmpty() || FileHash != Entry->JsonHash)
+			{
+				// The JSON changed since the last sync: the JSON check compares it with the asset, and its values win there too.
+				continue;
+			}
+			const FString SavedHash = GetSavedHash(PackageName);
+			if (!Entry->AssetHash.IsEmpty() && !SavedHash.IsEmpty() && Entry->AssetHash != SavedHash)
+			{
+				// The .uasset changed since the last sync: the JSON check lists it as changed in the asset.
+				continue;
+			}
+			const int32 ErrorCount = OutErrors.Num();
+			if (Detect(PackageName, Text, FileHash, false, true, OutErrors))
+			{
+				OutListed.Add(PackageName);
+				++Listed;
+			}
+			else if (OutErrors.Num() > ErrorCount)
+			{
+				// Not loaded: check the class again next time.
+				bAllChecked = false;
+			}
+			else if (UObject* Asset = FindLoadedAsset(PackageName); Asset && !IsDirty(Asset))
+			{
+				// The values match. Rewrite the file if only its form is out of date, e.g. it lacks a property that was just added.
+				WriteJson(Asset);
+			}
+		}
+		if (Listed > 0)
+		{
+			UE_LOG(LogJsonDataAssetSync, Display, TEXT("%s: %d data assets took new class defaults that their JSON does not have"), *ClassPath, Listed);
+		}
+		// Recorded before an automatic apply saves the listed assets, and only if no asset was left unchecked.
+		if (bAllChecked)
+		{
+			Cache.SetClassHash(ClassPath, Hash);
+		}
+	}
+}
+
+void UJsonDataAssetSyncSubsystem::QueueClassCheck()
+{
+	if (ClassCheckTicker.IsValid())
+	{
+		return;
+	}
+	ClassCheckTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this](float)
+	{
+		if ((GEditor && GEditor->PlayWorld) || IAssetRegistry::GetChecked().IsLoadingAssets())
+		{
+			// Assets are not applied during Play In Editor; at start-up, the first sync runs the check.
+			return true;
+		}
+		ClassCheckTicker.Reset();
+		RunClassCheck();
+		return false;
+	}));
+}
+
+void UJsonDataAssetSyncSubsystem::RunClassCheck()
+{
+	TArray<FString> Listed;
+	TArray<FString> Errors;
+	CheckClasses(Listed, Errors);
+	SaveCache();
+	ReportErrors(Errors);
+	if (Listed.Num() == 0)
+	{
+		return;
+	}
+	if (GetDefault<UJsonDataAssetSyncSettings>()->Mode == EJsonSyncMode::Automatic)
+	{
+		AutoApply(Listed);
+	}
 	ShowPendingNotification();
 	OnPendingChanged.Broadcast();
 }
 
+void UJsonDataAssetSyncSubsystem::OnBlueprintPreCompile(UBlueprint* Blueprint)
+{
+	// Only a data asset class: no other Blueprint changes what a JSON file holds.
+	if (Blueprint && Blueprint->ParentClass && Blueprint->ParentClass->IsChildOf(UDataAsset::StaticClass()))
+	{
+		bDataAssetClassCompiling = true;
+	}
+}
+
+void UJsonDataAssetSyncSubsystem::OnBlueprintCompiled()
+{
+	if (bDataAssetClassCompiling)
+	{
+		bDataAssetClassCompiling = false;
+		QueueClassCheck();
+	}
+}
+
+void UJsonDataAssetSyncSubsystem::OnReloadComplete(EReloadCompleteReason Reason)
+{
+	QueueClassCheck();
+}
+
 bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FString& Text, const FString& FileHash, bool bAssetChanged,
-	TArray<FString>& OutErrors)
+	bool bClassChanged, TArray<FString>& OutErrors)
 {
 	const FSyncEntry* Entry = Cache.Find(PackageName);
 	const TOptional<FSyncEntry> OldEntry = Entry ? TOptional<FSyncEntry>(*Entry) : TOptional<FSyncEntry>();
-
-	FPending State;
-	State.FileHash = FileHash;
-	FAssetDefaults FileDoc;
-	if (FromJson(Text, FileDoc, State.Error))
-	{
-		State.File = MoveTemp(FileDoc);
-	}
 
 	UObject* Asset = FPackageName::DoesPackageExist(PackageName) ? LoadAsset(PackageName) : nullptr;
 	if (!Asset)
@@ -571,6 +819,16 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 		// Reported with the other files that could not be checked. Nothing is recorded, so the next sync tries again.
 		OutErrors.Add(FString::Printf(TEXT("%s: cannot load the asset"), *PackageName));
 		return false;
+	}
+
+	FPending State;
+	State.FileHash = FileHash;
+	// Still a class change if it was pending as one: Detect runs again for a pending asset at each start.
+	State.bClassChanged = bClassChanged || (OldEntry && OldEntry->bPending && OldEntry->bClassChanged);
+	FAssetDefaults FileDoc;
+	if (ParseFile(Text, Asset, FileDoc, State.Error, true))
+	{
+		State.File = MoveTemp(FileDoc);
 	}
 	const FAssetDefaults Current = Capture(Asset);
 	const bool bParentDiffers = State.File && ParentDiffers(*State.File, Current);
@@ -600,14 +858,16 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 	Inputs.bAssetChanged = bAssetChanged;
 	Inputs.bAssetDirty = IsDirty(Asset);
 	Inputs.bParentDiffers = bParentDiffers;
+	Inputs.bClassChanged = bClassChanged;
 	switch (ChooseBase(Inputs))
 	{
 	case EBaseSource::Stored:
 	{
+		// Completed as well: a base stored by an older plugin version holds only the values that differed from the class defaults.
 		FAssetDefaults Base;
 		if (Cache.LoadBase(PackageName, Base))
 		{
-			State.Base = MoveTemp(Base);
+			State.Base = Complete(Asset, Base);
 		}
 		break;
 	}
@@ -620,7 +880,8 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 		}
 		break;
 	case EBaseSource::Current:
-		// The asset is the one last synced, so the JSON changed every key that differs.
+		// The asset is the one last synced (apart from new class defaults, which the JSON's values override), so the JSON changed every
+		// key that differs.
 		State.Base = Current;
 		Cache.SaveBase(PackageName, Current);
 		break;
@@ -644,7 +905,7 @@ bool UJsonDataAssetSyncSubsystem::Detect(const FString& PackageName, const FStri
 		UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: %s"), *GetJsonPath(PackageName), *State.Error);
 	}
 	// Keep the hashes of the last sync: they tell whether the file still has no changes of its own.
-	Cache.Set(PackageName, { OldEntry ? OldEntry->JsonHash : FString(), OldEntry ? OldEntry->AssetHash : FString(), true });
+	Cache.Set(PackageName, { OldEntry ? OldEntry->JsonHash : FString(), OldEntry ? OldEntry->AssetHash : FString(), true, State.bClassChanged });
 	Pending.Add(PackageName, MoveTemp(State));
 	Resolved.Remove(PackageName);
 	return true;
@@ -668,6 +929,7 @@ bool UJsonDataAssetSyncSubsystem::GetPendingView(const FString& PackageName, FPe
 	OutView = FPendingView();
 	OutView.PackageName = PackageName;
 	OutView.bHasBase = State->Base.IsSet();
+	OutView.bClassChanged = State->bClassChanged;
 	if (!State->File)
 	{
 		OutView.Error = State->Error;
@@ -914,7 +1176,7 @@ void UJsonDataAssetSyncSubsystem::Resolve(const FString& PackageName, UObject* A
 			Res.FileHash = ReadJsonHash(GetJsonPath(PackageName), Text);
 			FAssetDefaults Doc;
 			FString Error;
-			if (FromJson(Text, Doc, Error))
+			if (ParseFile(Text, Asset, Doc, Error))
 			{
 				Res.ReviewedFile = MoveTemp(Doc);
 			}
@@ -936,7 +1198,7 @@ void UJsonDataAssetSyncSubsystem::MarkChangedAfterReview(const FString& PackageN
 	FPending State;
 	State.FileHash = HashText(Text);
 	FAssetDefaults FileDoc;
-	if (FromJson(Text, FileDoc, State.Error))
+	if (ParseFile(Text, FindLoadedAsset(PackageName), FileDoc, State.Error))
 	{
 		State.File = MoveTemp(FileDoc);
 	}
@@ -975,7 +1237,7 @@ bool UJsonDataAssetSyncSubsystem::OverwriteJson(const FString& PackageName)
 		Res.FileHash = ReadJsonHash(GetJsonPath(PackageName), Text);
 		FAssetDefaults Doc;
 		FString Error;
-		if (FromJson(Text, Doc, Error))
+		if (ParseFile(Text, Asset, Doc, Error))
 		{
 			Res.ReviewedFile = MoveTemp(Doc);
 		}
@@ -1023,7 +1285,7 @@ bool UJsonDataAssetSyncSubsystem::IsJsonUnchanged(const FString& PackageName) co
 void UJsonDataAssetSyncSubsystem::MarkPending(const FString& PackageName, FPending&& State)
 {
 	const FSyncEntry* Entry = Cache.Find(PackageName);
-	Cache.Set(PackageName, { Entry ? Entry->JsonHash : FString(), Entry ? Entry->AssetHash : FString(), true });
+	Cache.Set(PackageName, { Entry ? Entry->JsonHash : FString(), Entry ? Entry->AssetHash : FString(), true, State.bClassChanged });
 	if (State.Base)
 	{
 		Cache.SaveBase(PackageName, *State.Base);
@@ -1106,15 +1368,26 @@ void UJsonDataAssetSyncSubsystem::ReportMissingPairs()
 		FText::FromString(FString::Join(Lines, TEXT(", ")))), ENotice::Warning);
 }
 
-void UJsonDataAssetSyncSubsystem::NotifySaveSkipped(const FString& PackageName, bool bChangedAfterReview)
+void UJsonDataAssetSyncSubsystem::NotifySaveSkipped(const FString& PackageName, ESaveSkipped Reason)
 {
-	UE_LOG(LogJsonDataAssetSync, Warning, TEXT("Saved %s but did not write %s: the JSON has changes that are not reviewed"),
-		*PackageName, *GetJsonPath(PackageName));
-
 	const FText AssetName = FText::FromString(GetAssetName(PackageName));
-	FNotificationInfo Info(bChangedAfterReview
-		? FText::Format(LOCTEXT("SaveSkippedChanged", "Saved {0}, but did not write its JSON: the JSON changed again after you reviewed it"), AssetName)
-		: FText::Format(LOCTEXT("SaveSkipped", "Saved {0}, but did not write its JSON: the JSON has changes you have not reviewed"), AssetName));
+	FText Text;
+	switch (Reason)
+	{
+	case ESaveSkipped::Unreviewed:
+		Text = FText::Format(LOCTEXT("SaveSkipped", "Saved {0}, but did not write its JSON: the JSON has changes you have not reviewed"), AssetName);
+		break;
+	case ESaveSkipped::ChangedAfterReview:
+		Text = FText::Format(LOCTEXT("SaveSkippedChanged", "Saved {0}, but did not write its JSON: the JSON changed again after you reviewed it"), AssetName);
+		break;
+	case ESaveSkipped::ClassChanged:
+		Text = FText::Format(LOCTEXT("SaveSkippedClass", "Saved {0}, but did not write its JSON: the defaults of its class changed, and the JSON's values must be reviewed first"),
+			AssetName);
+		break;
+	}
+	UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s (%s)"), *Text.ToString(), *GetJsonPath(PackageName));
+
+	FNotificationInfo Info(Text);
 	Info.ExpireDuration = 10.0f;
 	Info.ButtonDetails.Add(FNotificationButtonInfo(
 		LOCTEXT("Review", "Review"),
@@ -1140,14 +1413,17 @@ void UJsonDataAssetSyncSubsystem::OnPackageSaved(const FString& PackageFileName,
 	const FSyncEntry* Entry = Cache.Find(PackageName);
 	if (Pending.Contains(PackageName) || (Entry && Entry->bPending))
 	{
-		if (IsJsonUnchanged(PackageName))
+		const FPending* State = Pending.Find(PackageName);
+		const bool bClassChanged = (State && State->bClassChanged) || (Entry && Entry->bPending && Entry->bClassChanged);
+		if (!bClassChanged && IsJsonUnchanged(PackageName))
 		{
 			// The JSON has no changes of its own, it only missed the asset's (e.g. the .uasset was committed alone). Saving the
-			// asset is the natural fix, so write it.
+			// asset is the natural fix, so write it. Not if the class defaults changed: the asset's new defaults would replace the
+			// JSON's values.
 			OverwriteJson(PackageName);
 			return;
 		}
-		NotifySaveSkipped(PackageName);
+		NotifySaveSkipped(PackageName, bClassChanged ? ESaveSkipped::ClassChanged : ESaveSkipped::Unreviewed);
 		return;
 	}
 
@@ -1160,7 +1436,7 @@ void UJsonDataAssetSyncSubsystem::OnPackageSaved(const FString& PackageFileName,
 		if (!FileHash.IsEmpty() && FileHash != Res->FileHash)
 		{
 			MarkChangedAfterReview(PackageName, Text);
-			NotifySaveSkipped(PackageName, true);
+			NotifySaveSkipped(PackageName, ESaveSkipped::ChangedAfterReview);
 			OnPendingChanged.Broadcast();
 			return;
 		}
@@ -1168,13 +1444,24 @@ void UJsonDataAssetSyncSubsystem::OnPackageSaved(const FString& PackageFileName,
 		return;
 	}
 
-	// Save guard: if the file changed since the last sync (e.g. a git pull with the editor open), writing would discard that change.
-	if (FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Text, *Path) && (!Entry || Entry->JsonHash != HashText(Text)))
+	// Save guards: writing the JSON would discard what it has that the asset does not, if
+	// - the file changed since the last sync (e.g. a git pull with the editor open), or
+	// - the class defaults changed since the last class check (e.g. the asset is saved before the check that a Blueprint compile queued
+	//   has run): the asset may have taken new defaults where its JSON has other values.
+	const bool bFileExists = FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Text, *Path);
+	const bool bFileChanged = bFileExists && (!Entry || Entry->JsonHash != HashText(Text));
+	const bool bClassChanged = bFileExists && !bFileChanged && HasClassChanged(Asset->GetClass());
+	if (bClassChanged)
+	{
+		QueueClassCheck();
+	}
+	if (bFileChanged || bClassChanged)
 	{
 		FPending State;
 		State.FileHash = HashText(Text);
+		State.bClassChanged = bClassChanged;
 		FAssetDefaults FileDoc;
-		if (FromJson(Text, FileDoc, State.Error))
+		if (ParseFile(Text, Asset, FileDoc, State.Error, true))
 		{
 			if (ValuesEqual(FileDoc, Capture(Asset)))
 			{
@@ -1183,9 +1470,9 @@ void UJsonDataAssetSyncSubsystem::OnPackageSaved(const FString& PackageFileName,
 			}
 			State.File = MoveTemp(FileDoc);
 		}
-		// No base: the asset was edited after the JSON changed, so either side may have changed any key.
+		// No base: the asset may have been edited since, so either side may have changed any key.
 		MarkPending(PackageName, MoveTemp(State));
-		NotifySaveSkipped(PackageName);
+		NotifySaveSkipped(PackageName, bClassChanged ? ESaveSkipped::ClassChanged : ESaveSkipped::Unreviewed);
 		OnPendingChanged.Broadcast();
 		return;
 	}

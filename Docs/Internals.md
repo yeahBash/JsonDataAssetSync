@@ -49,19 +49,23 @@ The same data comes in three forms:
 | Form | Type | Where |
 |---|---|---|
 | The asset | a `UDataAsset` (or subclass) instance | memory, `.uasset` |
-| Document | `FAssetDefaults`: `Asset`, `Parent` and the `Self` map of property text (`overrides.self`) | memory |
+| Document | `FAssetDefaults`: `Asset`, `Parent` and the `Values` map of property text (`values`) | memory |
 | JSON | text written by `ToJson`, read by `FromJson` | `<JsonDir>/<Root>/...json` |
 
 `Capture` turns an asset into a document, and `Apply` turns a document back into asset values. `ToJson` and `FromJson` convert
 between a document and text. The subsystem and the tab compare documents through their **flat** form, one map of key to value
-(`Flatten`). With only `self` left, the keys are property names.
+(`Flatten`). The keys are property names.
 
 Terms used below:
 
 - **Class default**: what a value is compared with: the asset's archetype, `GetArchetype()`, which for a data asset is its class
   default object.
-- **Override**: a value that differs from the class default. Only overrides are stored. A key missing from the document means "the
-  class default".
+- **Override**: a value that differs from the class default. A `.uasset` stores only overrides (delta serialization), so an asset
+  takes a changed class default wherever it had the old one.
+- **Snapshot**: a document holds every synced value of its asset, overrides or not (format 3). A key missing from a document (a
+  hand-written file, a format 2 file, a property added since) means "the class default"; the subsystem fills it in with `Complete`.
+- **Class hash**: `HashClassDefaults(Class)`, a hash of a class's synced default values. The cache records it per class at the last
+  class check, which is how a changed class default is noticed (see [CheckClasses](#checkclasses-the-class-check)).
 - **Base**: the values both sides had at the last sync, stored when a difference is first detected (see
   [2.6](#26-sync-state-syncstate)). It is the asset as it was then if only the JSON changed, or the JSON file if only the `.uasset`
   changed. It tells which side changed a key.
@@ -224,15 +228,15 @@ Both lists are sorted. It reads the registry only, so it loads nothing. The subs
   an object of its own, which the format does not hold, so it stays in the `.uasset`;
 - `ArrayDim == 1`: fixed-size C arrays such as `int32 Values[4]` are skipped.
 
-The same rule is used when capturing and when applying. A file that names a skipped property is therefore an error, not a silent
-no-op.
+The same rule is used when capturing, hashing and applying. A file that names a skipped property has that key skipped with a
+warning (see [Resolving keys](#resolving-keys)).
 
 #### Capture
 
-`Capture(Asset)` builds the document from the asset in memory: `Asset` is the package name, `Parent` the class path. It walks every
-property (`TFieldIterator`, which includes inherited ones), skips the unsynced ones, and stores the value only if it differs from the
-class default (`FProperty::Identical`). The value is written with `ExportTextItem_Direct`, the Details-panel copy format, with the
-class default as the delta, so a struct lists only the fields that differ.
+`Capture(Asset)` builds the document from the asset in memory: `Asset` is the package name, `Parent` the class path. It stores
+every synced property (`GetSyncedProperties`: `TFieldIterator` with inherited ones, `IsSyncable`, sorted by name), whether or not it
+equals the class default. The value is written whole (`ExportWhole`: `ExportTextItem_Direct`, the Details-panel copy format, with no
+delta), so a struct lists every field. An empty array exports as `""`, which imports back as an empty array.
 
 Caveats:
 
@@ -240,11 +244,39 @@ Caveats:
 - Floats are exported in Unreal's canonical text: `2.500000`, not `2.5`. Hand-written values are accepted in any form Unreal can
   parse, but the next export rewrites them in canonical form.
 
+#### Resolving keys
+
+`ResolveValues(Class, Doc, Issues)` maps a document's keys to the class's synced properties. `Complete` and `Apply` both use it, so the
+editor's comparison and the apply agree. For each key, `FindSyncedProperty`:
+
+- finds the property by exact name. If there is none, it follows the property redirects (`FCoreRedirects`, `Type_Property`) of the
+  class and each super class. A **renamed** key is read under the new name with a warning ("save the asset to write the new name"),
+  or skipped with a warning if the document also has the new name;
+- an **unknown** key (no property, even through a redirect) or one that is **not synced** (`IsSyncable` false) is skipped with a
+  warning. The rest of the file is still used;
+- a key that matches a property only **case-insensitively** is an error ("unknown property (did you mean 'Speed'?)"). The key is kept
+  in the result, so that the difference shows in the tab, and `Apply` writes nothing.
+
+#### Complete
+
+`Complete(Asset, Doc, Issues)` is `ResolveValues` plus, for every synced property the document lacks, the archetype's value exported
+whole. A completed document has the same keys as `Capture(Asset)` (apart from keys of the wrong case), so comparisons do not depend on
+whether a file lists every key: a format 2 file, a hand-written one, or one written before a property was added compares by value.
+The subsystem completes every file it parses and every stored base (`ParseFile`, `Detect`).
+
+#### HashClassDefaults
+
+`HashClassDefaults(Class)` is `HashText` of one line per synced property, in name order: `Name Type = whole CDO value`, with the
+C++ type (`GetCPPType` with its extended type). It changes when a synced default changes, when a synced property is added, removed,
+renamed or changes type, and when a property becomes synced or stops being synced; it ignores class-only properties. A child class
+has its own hash, which includes the inherited properties, so a parent's change is seen through each child's hash. Cost: one export
+per property, without loading any asset.
+
 #### Serialization: ToJson
 
 `ToJson` writes the JSON by hand, not through `FJsonSerializer`, so that the output is byte-stable:
 
-- the top-level order is fixed: `schema`, `asset`, `parent`, `overrides`. `overrides` holds `self` only (always, `{}` if empty);
+- the top-level order is fixed: `schema` (3), `asset`, `parent`, `values` (always, `{}` if empty);
 - keys are sorted **case-sensitively** (ordinal), so `Z` comes before `a`;
 - two-space indent, `\n` line endings, a trailing newline, no timestamps;
 - strings are escaped as JSON requires (`\"`, `\\`, `\n`, `\t`, other control characters as `\u00XX`). Non-ASCII characters are
@@ -257,20 +289,24 @@ So `ToJson(FromJson(ToJson(X))) == ToJson(X)`, and exporting the same asset twic
 `FromJson` uses Unreal's JSON reader, then validates in this order:
 
 1. The text is valid JSON with an object at the root.
-2. `schema` is 2. Schema 1 gives "from an older version of the plugin; re-export"; anything else gives "'schema' must be 2".
-3. No unknown top-level field. This is how a schema-1 field such as `reset` is caught, and the `defaults` layout from before
-   `overrides` (also schema 2) gives "unknown field 'scope'".
+2. `schema` is 3 or 2 (`SchemaVersion`, `OldestReadableSchema`). Schema 1 gives "from an older version of the plugin; re-export";
+   anything else gives "'schema' must be 3 (or 2, from an older version of the plugin)".
+3. No unknown top-level field: for schema 3 `schema`, `asset`, `parent`, `values`; for schema 2 `overrides` instead of `values`. This
+   is how a schema-1 field such as `reset` is caught, and the `defaults` layout (also schema 2) gives "unknown field 'scope'".
 4. `asset` is present and non-empty.
 5. `parent` is optional.
-6. `overrides` is optional (missing means nothing is overridden) and must be an object with no field other than `self`, which is
-   optional. `components` and `widgets`, written by older versions of the plugin for Blueprints, are unknown fields. `self` is an
-   object of string values. A number or a bool where a string is expected is an error ("value must be a string of Unreal property
-   text"). Errors name the field by its path, e.g. `overrides.self.Damage`.
+6. Schema 3: `values` is optional (missing means every value is the class default) and an object of string values. Schema 2:
+   `overrides` is optional and must be an object with no field other than `self`, which is optional and is read into `Values`.
+   `components` and `widgets`, written by older versions of the plugin for Blueprints, are unknown fields. A number or a bool where a
+   string is expected is an error ("value must be a string of Unreal property text"). Errors name the field by its path, e.g.
+   `values.Damage` or `overrides.self.Damage`.
 
 Caveats:
 
 - JSON allows duplicate keys. Unreal's reader keeps the last one, without an error.
-- Values are not checked here, only their JSON type. Property names and values are validated by `Apply`.
+- Values are not checked here, only their JSON type. Property names are resolved by `Complete` and `Apply`, values parsed by
+  `Apply`.
+- A schema 2 document holds only overrides. It is written back as schema 3 (by `ToJson`) only after `Complete` or `Capture`.
 
 #### Comparing: Flatten and ValuesEqual
 
@@ -289,16 +325,16 @@ Caveats:
 #### Apply
 
 `Apply(Asset, Doc)` makes the asset's synced values match the document **exactly**. Every key in the document is set, and every
-override the asset has that the document does not list is reset to the class default. It runs in two passes.
+synced property the document does not list is reset to the class default. It runs in two passes.
 
 **Pass 1: validate and parse, writing nothing.**
 
 1. The asset must be a data asset ("not a data asset"), and `Doc.Asset` must equal its package name ("the JSON is for X, not Y").
-2. `Current = Capture(Asset)` lists the asset's current overrides.
-3. If `Doc.Parent` is set and differs from the asset's class, add a warning only ("class differs").
-4. For each key in the document: find the property by exact, case-sensitive name. A wrong case gives "unknown property (did you mean
-   'Speed'?)". Check `IsSyncable`, then parse the text onto a **copy of the class default's value** (`PrepareWrite`).
-5. For each key in `Current` but not in the document: prepare a write of the class default's value (a reset).
+2. If `Doc.Parent` is set and differs from the asset's class, add a warning only ("class differs").
+3. `ResolveValues` (see [Resolving keys](#resolving-keys)): unknown, not-synced and renamed keys are warnings, a key of the wrong
+   case an error. Stop on an error.
+4. For each synced property: parse the document's text onto a **copy of the class default's value** (`PrepareWrite`), or, if the
+   document does not list it, prepare a write of the class default's value (a reset).
 
    Parsing (`ImportValue`) is strict:
    - `ImportText_Direct` must succeed;
@@ -312,8 +348,8 @@ and `PostEditChangeProperty(ValueSet)`. This is the sequence the Details panel u
 
 Consequences:
 
-- Because missing keys are reset, `Apply` with a *partial* document would wipe the other overrides. The subsystem never does
-  that: it always builds a complete document with `TakeKeys` (see [2.6](#26-sync-state-syncstate)).
+- Because missing keys are reset, `Apply` with a *partial* document resets the other properties. The subsystem never applies one:
+  it builds the document with `TakeKeys` from the asset's captured values (see [2.6](#26-sync-state-syncstate)).
 - Struct values are parsed onto the class default's value. A struct text that lists only some fields leaves the others at the
   **class default's** values, not at the asset's current ones.
 - Arrays, sets and maps are replaced as a whole by the parsed text.
@@ -343,7 +379,8 @@ subsystem uses them, and the tests check them directly.
 #### DiffKeys(Base, File, Current)
 
 DiffKeys lists every key whose value differs between the file and the asset, sorted case-sensitively. For each one it records the
-JSON value, the asset value (either can be unset, meaning "not overridden", shown as `(default)`) and which side changed it:
+JSON value, the asset value (either can be unset if that side has no such key, shown as `(default)`; with completed documents
+this happens only for a key of the wrong case) and which side changed it:
 
 | Base value equals… | Change | The tab uses by default | Meaning |
 |---|---|---|---|
@@ -373,6 +410,7 @@ ChooseBase decides where the base of a newly detected difference comes from. Its
 | `bAssetChanged` | the package's saved hash differs from the entry's `AssetHash` (false if either is unknown) |
 | `bAssetDirty` | the asset has unsaved edits |
 | `bParentDiffers` | the file's `parent` is set and differs from the asset's class |
+| `bClassChanged` | the class check found that the class defaults changed since the last check |
 
 The rules, first match wins:
 
@@ -380,6 +418,7 @@ The rules, first match wins:
 |---|---|---|
 | pending | `Stored` | keep the base from the first detection |
 | no entry | `None` | nothing is known about the last sync |
+| JSON unchanged, class defaults changed, `.uasset` unchanged | `Current`, or `None` if the asset is dirty or the class differs | neither file changed, so the asset's differences came from the class defaults, and the JSON's values win. Unsaved edits or another class make the origin of a difference unknown. |
 | JSON unchanged | `File` | the file is what was synced, so the asset changed every key that differs (**asset changed**). This holds even if the asset is dirty or its class changed. |
 | class differs, asset changed, or asset dirty | `None` | both sides moved, or the file's values are relative to another class |
 | otherwise | `Current` | the asset is what was synced, so the JSON changed every key that differs |
@@ -396,7 +435,8 @@ The cache is local state in `<ProjectSaved>/JsonDataAssetSync/`. It is never com
 
 ```
 Saved/JsonDataAssetSync/
-  cache.json                      { "version": 2, "entries": { "/Game/A/DA_B": { "json": "<md5>", "asset": "<io hash>", "pending": true } } }
+  cache.json                      { "version": 2, "entries": { "/Game/A/DA_B": { "json": "<md5>", "asset": "<io hash>", "pending": true, "class": true } },
+                                    "classes": { "/Script/MyGame.LampData": "<md5>" } }
   Base/Game/A/DA_B.json           base snapshot of a pending asset (same format as the synced files)
 ```
 
@@ -409,6 +449,11 @@ Saved/JsonDataAssetSync/
   set, and an older cache without it still loads (the version stays 2).
 - `bPending`: the asset is waiting for review. This survives an editor restart, and so does the save guard that comes with it.
   While pending, both hashes keep describing the last sync.
+- `bClassChanged` (`"class"`, written only with `pending`): pending because the class defaults changed. The asset holds new defaults
+  that its JSON does not, so saving it must not write the JSON even though the JSON has no changes of its own.
+
+`ClassHashes` (`"classes"`) maps a class path to its `HashClassDefaults` at the last class check. It is optional: a cache without it
+loads, and each class is then recorded at the next check.
 
 Loading:
 
@@ -421,7 +466,8 @@ Loading:
 `Save` writes the entries sorted, and writes `pending` only when it is true. `Remove(Package)` also deletes the base file.
 
 **The base** (`SaveBase`, `LoadBase`, `DeleteBase`) is chosen by `ChooseBase` when a difference is first detected: `Capture(asset)`
-if only the JSON changed, or the parsed file if only the `.uasset` changed. It is stored as a schema-2 document. It stays fixed while
+if only the JSON changed (or the class defaults), or the parsed file if only the `.uasset` changed. It is stored as a schema-3
+document, and completed when it is loaded (a base stored by an older plugin version holds only overrides). It stays fixed while
 the asset is pending: later checks reuse it instead of capturing again. That is what lets the tab see edits made to the asset after
 the detection as `Asset` or `Both`. It is deleted when the pending state ends. Deleting the `Base` folder by hand is safe: pending
 assets then show every key as a conflict.
@@ -435,8 +481,8 @@ and the subsystem never run together.
 
 | Member | Lives | Holds |
 |---|---|---|
-| `Cache` | disk (`Saved/`) | `FSyncCache`: JSON hash, saved hash and pending flag per package, plus base files |
-| `Pending` | memory | package → `FPending { File (parsed doc, unset if broken), Error, Base (unset if unknown), FileHash (of the file compared) }`. Mirrors the cache's pending entries once a sync has run. |
+| `Cache` | disk (`Saved/`) | `FSyncCache`: JSON hash, saved hash and pending flags per package, class hashes, plus base files |
+| `Pending` | memory | package → `FPending { File (parsed and completed doc, unset if broken), Error, Base (unset if unknown), FileHash (of the file compared), bClassChanged }`. Mirrors the cache's pending entries once a sync has run. |
 | `Resolved` | memory, this session only | package → `FResolved { FileHash, ReviewedFile, Before, TransactionId }` for assets applied or overwritten but not saved since. `FileHash` and `ReviewedFile` are the file the user reviewed; `Before` is the pending state before the apply (unset for Write JSON); `TransactionId` is the apply transaction, if it changed the asset. |
 | `Undone` | memory, this session only | the same records for applies that were undone, so that a redo can resolve them again |
 | `UndoRedoTransactionId` | memory | the transaction being undone or redone, set by `MatchesContext` just before `PostUndo` / `PostRedo` |
@@ -444,6 +490,8 @@ and the subsystem never run together.
 | `PendingNotification` | memory | the "N asset(s) differ" toast, so it can be replaced |
 | `bCacheLoadFailed` | memory | the cache could not be read; the first sync shows a toast and clears it |
 | `bCacheSaveFailed` | memory | the last cache save failed and its toast was shown; cleared by the next save that works |
+| `bDataAssetClassCompiling` | memory | a data asset Blueprint class is being compiled; the class check is queued when the compile ends |
+| `ClassCheckTicker` | memory | the queued class check, if any |
 
 #### Initialize and Deinitialize
 
@@ -453,7 +501,9 @@ and the subsystem never run together.
 2. Subscribes to `UPackage::PackageSavedWithContextEvent` and to the asset registry's `OnAssetRenamed` and `OnAssetRemoved`.
 3. If the registry is still scanning, waits for `OnFilesLoaded`. Otherwise it waits one tick. Either way it then calls
    `SyncFromJson`.
-4. Registers for undo and redo (`GEditor->RegisterForUndo`; the subsystem is an `FEditorUndoClient`).
+4. Registers for undo and redo (`GEditor->RegisterForUndo`; the subsystem is an `FEditorUndoClient`), and subscribes to
+   `GEditor->OnBlueprintPreCompile`, `GEditor->OnBlueprintCompiled` and `FCoreUObjectDelegates::ReloadCompleteDelegate` (see
+   [CheckClasses](#checkclasses-the-class-check)).
 5. Registers the console command `JsonDataAssetSync.Sync` (→ `SyncFromJson`).
 6. Logs the synced roots and the JSON root.
 
@@ -483,16 +533,18 @@ This runs at start-up, on `JsonDataAssetSync.Sync` and on the tab's Refresh butt
       `Detect` with the asset-changed flag.
    7. In Automatic mode, if the asset became or stayed pending, remember it for auto-apply.
 3. Pending assets whose JSON file no longer exists are dropped: there is nothing left to review.
-4. Save the cache, log a summary, and show one error toast if any file could not be checked: unreadable, or (from `Detect`) the
+4. The class check (`CheckClasses`, below), after the files so that an asset they listed is left to them. In Automatic mode the
+   assets it lists join the auto-apply.
+5. Save the cache, log a summary, and show one error toast if any file could not be checked: unreadable, or (from `Detect`) the
    asset cannot be loaded. Each is logged as an error. Nothing is recorded for them, so the next sync tries again.
-5. `ReportMissingPairs` (below).
-6. **Automatic apply.** For each remembered asset, get the view (see below). The asset is applied only if the file parses and
+6. `ReportMissingPairs` (below).
+7. **Automatic apply** (`AutoApply`). For each remembered asset, get the view (see below). The asset is applied only if the file parses and
    `CanAutoApply` agrees:
    - there is a base;
    - the classes agree;
    - no key is `Both`;
    - at least one key is `Json` (an asset that changed while its JSON did not stays listed);
-   - the package is not dirty, because the apply saves it (step 3 below would save the user's unsaved edits too). A dirty asset
+   - the package is not dirty, because the apply saves it (the save would save the user's unsaved edits too). A dirty asset
      usually has no base anyway, but one that was already pending keeps its stored base;
    - `IsInUndoHistory` is false: no transaction in `GEditor->Trans` (the whole queue, so undo and redo steps) holds an object of
      the asset's package. Otherwise the asset stays listed, with a log line.
@@ -509,9 +561,56 @@ This runs at start-up, on `JsonDataAssetSync.Sync` and on the tab's Refresh butt
    The save keeps the `.uasset` on disk (what the game uses) equal to the JSON, and closes a hole: left unsaved, a Reload or a
    source control revert of the asset would bring back its old values while it is still in `Resolved`, and its next save would
    write them over the JSON.
-7. Show the pending toast (Review / Later) if anything is pending, and broadcast `OnPendingChanged`, which refreshes the tab.
+8. Show the pending toast (Review / Later) if anything is pending, and broadcast `OnPendingChanged`, which refreshes the tab.
 
-In Manual mode step 6 does nothing: every difference stays listed.
+In Manual mode step 7 does nothing: every difference stays listed.
+
+#### CheckClasses: the class check
+
+A `.uasset` stores only overrides, so when a class default changes, every asset that had the old default takes the new one without
+its `.uasset` or its JSON changing, and the hash checks above see nothing. The class check finds these assets. The JSON holds every
+value and wins, so they get their JSON's values back.
+
+`CheckClasses(Listed, Errors)`:
+
+1. `FindSyncedClasses`: the asset registry's data assets (class `UDataAsset`, recursive, which includes Blueprint classes) in the
+   synced roots, main assets only, synced, **with a cache entry**, grouped by class path. No asset is loaded.
+2. For each class: find it (`LoadDataAssetClass` loads a Blueprint class that is not in memory; a class that no longer exists is
+   skipped, and the JSON check reports its assets) and compute `HashClassDefaults`.
+   - The same hash as recorded: nothing to do.
+   - No recorded hash (a new class, a new cache, the first start with this plugin version): record it. What the assets hold now is
+     the starting point.
+   - A different hash: check each of the class's assets, skipping those that are pending or resolved (the user's review stands), have
+     a JSON hash other than the entry's (the JSON check compares them), or a saved hash other than the entry's (the JSON check lists
+     them as asset changed). The others go to `Detect` with `bClassChanged`: an asset that differs from its JSON is listed with the
+     asset as the base, so every key it took from the class is a `Json` change; with unsaved edits there is no base. An asset that
+     matches has its JSON rewritten if only the file's form is out of date (`WriteJson`, which writes only if the text differs), e.g.
+     a format 2 file or a key for a new property.
+   - The new hash is recorded once every asset was checked; an asset that cannot be loaded leaves the old hash, so the next check
+     tries again. It is recorded **before** the automatic apply saves the listed assets, so their saves do not hit the class guard.
+
+`QueueClassCheck` runs `RunClassCheck` on a later tick, once no Play In Editor session runs and the asset registry has loaded.
+`RunClassCheck` is `CheckClasses`, `SaveCache`, the error toast, `AutoApply` in Automatic mode, and the pending toast and broadcast
+if anything was listed. It is queued:
+
+- after Live Coding or a hot reload (`ReloadCompleteDelegate`). With reinstancing (the editor's default), Live Coding rebuilds the CDO
+  of a patched class and updates every loaded object whose value equalled the old default (`UpdateDefaultProperties` in
+  `ReloadUtilities.cpp`), so loaded assets look as they would after loading from disk. Without reinstancing the CDO does not change
+  until the editor restarts, and the start-up check finds it;
+- after a data asset Blueprint class is compiled: `OnBlueprintPreCompile` sets `bDataAssetClassCompiling` if the Blueprint's parent
+  class is a `UDataAsset`, and `OnBlueprintCompiled` (which has no parameters) queues the check if it is set. The compile's
+  reinstancing propagates the new defaults to loaded assets in the same way. Other Blueprints never queue it;
+- by the class guard of `OnPackageSaved` (below).
+
+Caveats:
+
+- A child class has its own hash, so a parent's change is checked through each child's hash, but a class without synced assets is
+  never hashed.
+- A format 2 file lacks the keys that were class defaults when it was written. `Complete` fills them in with the **current**
+  defaults, so if the class changes before the file is rewritten, those keys follow the new default, as with the old format. That
+  is why the README asks for one `-export` after upgrading.
+- The first check of a class with no recorded hash trusts the assets as they are, so a class default changed while the plugin was
+  off (or before this plugin version) is not noticed.
 
 #### ReportMissingPairs
 
@@ -523,9 +622,9 @@ fixed.
 
 #### Detect: one changed file
 
-`Detect(Package, Text, Hash, bAssetChanged, Errors)` loads the asset, captures it as `Current` and parses the file. It runs when
-the JSON or the `.uasset` changed (or the asset is pending). If the asset cannot be loaded, it adds an error to `Errors` and
-returns.
+`Detect(Package, Text, Hash, bAssetChanged, bClassChanged, Errors)` loads the asset, captures it as `Current` and parses and
+completes the file (`ParseFile`, which logs the warnings of `Complete`). It runs when the JSON or the `.uasset` changed, the asset is
+pending, or the class check found a class change. If the asset cannot be loaded, it adds an error to `Errors` and returns.
 
 **If the file parses, its `parent` agrees with the asset's class, and `ValuesEqual(File, Current)`**, the two sides agree, e.g. a
 teammate committed both. The asset is removed from `Pending`, and then:
@@ -544,12 +643,13 @@ were closed without saving. Then the asset on disk would differ from the file, b
 
 | Result | Base |
 |---|---|
-| `Stored` | the stored base file (none if it is missing) |
+| `Stored` | the stored base file, completed (none if it is missing) |
 | `File` | the parsed file, saved as the base file. Every differing key shows as `Asset`: **asset changed**. |
 | `Current` | `Current`, saved as the base file. Every differing key shows as `Json`. |
 | `None` | none: every key is a conflict |
 
-A class mismatch is logged as a warning. The entry becomes `{old hashes or "", pending}`. The asset is added to `Pending` (with the
+A class mismatch is logged as a warning. The entry becomes `{old hashes or "", pending, class changed}`, where the class flag is
+`bClassChanged` or the flag of the entry it replaces (a pending class change stays one at the next start). The asset is added to `Pending` (with the
 file's hash) and removed from `Resolved`. The differing keys are logged. A broken file is logged as a warning and is pending with
 its error.
 
@@ -558,7 +658,7 @@ Note that Detect loads every asset whose JSON or `.uasset` changed. After a larg
 #### GetPendingView
 
 GetPendingView builds what the tab shows for one pending asset: error, `bHasBase`, `DiffKeys(Base, File, Capture(asset))`, and
-`JsonParent` / `AssetParent` when the classes differ. It captures the asset **now**, so the view reflects the asset's current
+`JsonParent` / `AssetParent` when the classes differ, and `bClassChanged`. It captures the asset **now**, so the view reflects the asset's current
 in-memory values. `IsJsonOutOfDate()` is true when there is a base and every key is `Asset`.
 
 #### ApplyJson, ApplyBatch and Resolve
@@ -648,9 +748,11 @@ The save event fires for every saved package. The handler returns at the first c
 1. Autosaves, procedural saves and cooking are ignored.
 2. `Package->FindAssetInPackage()` is not synced (not a data asset, or not in a synced package): ignored.
 3. **Pending** (in `Pending` or flagged in the cache):
-   - if the file's hash still equals the entry's `JsonHash` (`IsJsonUnchanged`), the JSON has no changes of its own and is only
-     out of date: `OverwriteJson`, which clears the pending state and writes the file. Saving keeps the asset's values, the same as
-     Write JSON;
+   - if the file's hash still equals the entry's `JsonHash` (`IsJsonUnchanged`) and the asset is not pending for a class change, the
+     JSON has no changes of its own and is only out of date: `OverwriteJson`, which clears the pending state and writes the file.
+     Saving keeps the asset's values, the same as Write JSON;
+   - pending for a class change: skip writing, with "the defaults of its class changed" in the toast. Writing would put the new
+     defaults over the JSON's values without a review;
    - otherwise skip writing, and show "Saved X, but did not write its JSON: the JSON has changes you have not reviewed" with a
      Review button.
 4. **Resolved**: the file may differ from the last sync, but it must still be the reviewed file.
@@ -666,9 +768,13 @@ The save event fires for every saved package. The handler returns at the first c
    - if the file parses and its values equal the asset's, write: nothing would be lost, and this only normalizes the file;
    - otherwise, mark it **pending without a base** (`MarkPending`), show the skipped-save toast and refresh the tab. There is no
      base because the asset has been edited since the file changed, so either side may have changed any key.
-6. Otherwise, `WriteJson`.
+6. **Class guard**: if the file is unchanged but the asset's class hash differs from the recorded one (`HasClassChanged`), the
+   class defaults changed and the class check has not run yet (e.g. the asset is saved right after a Blueprint compile, before the
+   queued check). The asset may hold new defaults that its JSON does not. The check is queued, and the file is handled as in the
+   save guard: written if the values are equal, otherwise pending without a base and flagged as a class change.
+7. Otherwise, `WriteJson`.
 
-Resolved assets get step 4 instead of the save guard: after an apply the file still differs from the cached hash, and the save
+Resolved assets get step 4 instead of the guards: after an apply the file still differs from the cached hash, and the save
 that follows is meant to write it.
 
 #### OnAssetRenamed
@@ -716,7 +822,9 @@ program holds it open).
 - `ShowPendingNotification` replaces the previous "N asset(s) differ" toast with a sticky one: up to eight names, then "and N more",
   with Review (opens the tab) and Later (closes the toast) buttons. It is shown after every `SyncFromJson` that leaves something
   pending, including the Refresh button.
-- `NotifySaveSkipped` shows a 10 s toast with a Review button, and logs a warning.
+- `NotifySaveSkipped(Package, Reason)` shows a 10 s toast with a Review button, and logs it as a warning. The reason is
+  `Unreviewed` ("the JSON has changes you have not reviewed"), `ChangedAfterReview` ("the JSON changed again after you reviewed
+  it") or `ClassChanged` ("the defaults of its class changed, and the JSON's values must be reviewed first").
 
 ### 2.8 The JSON Sync tab: SJsonSyncPanel
 
@@ -724,7 +832,8 @@ program holds it open).
 
 - a summary line and a **Refresh** button (= `SyncFromJson`);
 - on the left (30%), the **asset list**: Asset, Status. Status, first match wins: "Cannot read the JSON" (orange),
-  "N keys, class differs" (orange), "N keys, asset changed" (orange), "N keys, conflicts" (orange), "N keys". Double-clicking an
+  "N keys, class differs" (orange), "N keys, asset changed" (orange), "N keys, class defaults changed" (orange without a base),
+  "N keys, conflicts" (orange), "N keys". Double-clicking an
   asset opens its editor;
 - on the right (70%):
   - a detail line: the package, and, first match wins, the parse error, the two classes, the "asset changed, its JSON did not"
@@ -793,35 +902,38 @@ Caveats:
 - `-import` ignores the mode and the review: it is meant for deliberate bulk use (CI, a scripted migration), not for teammates'
   everyday sync.
 - `-verify` is strict about formatting. A hand-edited file with the same values but different spacing or key order fails, as does a
-  float written as `2.5`. Re-export to fix it.
+  float written as `2.5`, a format 2 file and a file that lacks a key. Re-export to fix it.
+- `-import` logs the warnings of unknown and renamed keys and applies the rest.
 - The commandlet does not read or write the editor's cache. The next editor start handles its changes: the file hashes no longer
   match the cache, so the files are compared again, match their assets, and are recorded.
 - In Git Bash, set `MSYS_NO_PATHCONV=1`, or `/Game/...` arguments are turned into Windows paths.
 
 ### 2.10 Automation tests
 
-There are 18 tests under `JsonDataAssetSync.*`, compiled only with `WITH_DEV_AUTOMATION_TESTS`.
+There are 22 tests under `JsonDataAssetSync.*`, compiled only with `WITH_DEV_AUTOMATION_TESTS`.
 
-`Private/Tests/JsonDataAssetSyncTests.cpp` holds the 12 tests of the library. `FTestData` builds a Blueprint data asset class (a subclass of `UPrimaryDataAsset` with a double, a
+`Private/Tests/JsonDataAssetSyncTests.cpp` holds the 14 tests of the library. `FTestData` builds a Blueprint data asset class (a subclass of `UPrimaryDataAsset` with a double, a
 linear colour, an int array and a class-only variable) and a data asset of it, in `/Temp` packages, so they never touch project
 content or the JSON folder. `MissingPairs` uses a JSON folder of its own under `Saved/` and deletes it afterwards.
 
 | Test | Covers |
 |---|---|
-| `Format` | output format, key order, escaping, round trip, rejected documents (bad JSON, schema 1 and 3, the old `defaults` layout, missing asset, `reset` field, unknown fields at the top level and in `overrides` including `components`, non-object `overrides`, number value), a file without `overrides`, path mapping, hash ignoring line endings |
-| `RoundTrip` | capture → import → capture is stable; re-importing the export changes nothing |
-| `RejectsBadValues` | unknown property, wrong case, bad array, unknown struct field, trailing text, class-only variable, wrong asset; nothing applied in each case |
+| `Format` | output format (schema 3, `values`), key order, escaping, round trip, rejected documents (bad JSON, schema 1 and 4, the old `defaults` layout, missing asset, `reset` field, unknown fields at the top level and in `overrides` including `components`, `overrides` in schema 3, non-object `overrides` and `values`, number values), files without `overrides` or `values`, schema 2 read and written as 3, path mapping, hash ignoring line endings |
+| `RoundTrip` | capture holds every synced value (not class-only ones); capture → import → capture is stable; re-importing the export changes nothing |
+| `RejectsBadValues` | wrong case, bad array, unknown struct field, trailing text, wrong asset: nothing applied; an unknown key and a class-only one are skipped with a warning and the rest applied |
 | `MissingKeyResets` | keys missing from the document go back to the class default |
 | `Merge` | `DiffKeys` classification (Json, Asset, Both, no base), `TakeKeys` + `Apply` keeps the local change |
+| `Complete` | missing keys filled with the class defaults, unknown key a warning, wrong case an error kept as a key, a renamed property through a redirect, both names present |
+| `ClassHash` | `HashClassDefaults` is stable, ignores asset values and class-only defaults, changes with a synced default |
 | `TakeKeys` | take and remove keys; `ValuesEqual` ignores asset and parent |
 | `ChangedAfterReview` | with the reviewed file as the base, a later file change is `Json`, a kept asset value is `Asset`, both is `Both`; `CanAutoApply` on each |
-| `Cache` | cache and base round trip (including the asset hash), an old cache version is dropped, a broken cache reports failure |
-| `BaseChoice` | `ChooseBase` for every rule, `CanAutoApply` (base, class, conflict, asset changed, no keys), an asset-changed JSON diffs as `Asset` keys |
+| `Cache` | cache and base round trip (including the asset hash, the class flag, kept only with pending, and the class hashes), an old cache version is dropped, a cache without class hashes loads, a broken cache reports failure |
+| `BaseChoice` | `ChooseBase` for every rule (including the class-changed ones), `CanAutoApply` (base, class, conflict, asset changed, no keys), an asset-changed JSON diffs as `Asset` keys |
 | `Settings` | defaults (Automatic, no exclusions), synced roots, `IsSyncedPackage` (engine, temp, whole-folder match, excluded folders) |
 | `DataAsset` | `IsDataAsset` for a data asset, its class Blueprint, a class default, null and a package; `Apply` refuses a non-data asset |
 | `MissingPairs` | a JSON without its asset is reported, one in an excluded folder is not, assets are synced and sorted, an asset with its JSON is in neither list |
 
-`Private/Tests/JsonDataAssetSyncSubsystemTests.cpp` holds the 6 tests of the subsystem, under `JsonDataAssetSync.Subsystem.*`.
+`Private/Tests/JsonDataAssetSyncSubsystemTests.cpp` holds the 8 tests of the subsystem, under `JsonDataAssetSync.Subsystem.*`.
 They run on the editor's own subsystem. `FSubsystemScope` (a friend of the subsystem) swaps its cache, pending, resolved and undone
 state for empty ones and points `JsonDir`, `Mode` and `ExcludedFolders` at a test setup, with the JSON folder and cache under
 `Saved/JsonDataAssetSyncTests/<Test>`. The data assets are of `UJsonDataAssetSyncTestAsset`, a native class (`Speed`, `Count`),
@@ -837,14 +949,20 @@ A manual Apply JSON leaves an undo step for a deleted test asset, so run them he
 
 | Test | Covers |
 |---|---|
-| `WriteOnSave` | a save writes the JSON (class defaults left out) and records the sync; the next save writes the new value; a sync then does nothing |
+| `WriteOnSave` | a save writes the JSON (class defaults included) and records the sync; the next save writes the new value; a sync then does nothing |
 | `Automatic` | a JSON-only change is applied and saved; with unsaved edits it is listed instead, without a base (every key `Both`); Write JSON keeps the asset's values |
 | `Manual` | a JSON change is listed with a base (`Json` key), the asset untouched; Apply and Save applies, saves and records the sync |
 | `SaveGuard` | a save after the JSON changed (no sync in between) does not write the JSON and lists the asset without a base; applying one key and saving writes the taken and the kept values |
 | `AssetChanged` | a new `.uasset` with its old JSON is listed as out of date (`Asset` key), not applied in Automatic mode, and the next save writes the JSON |
 | `MissingFiles` | a listed asset whose JSON is deleted is dropped from the list and the cache; a listed JSON whose asset is gone is forgotten, its file kept |
+| `ClassCheck` | (Automatic) the first check records the class hash; after a class default change, an asset that took it gets the JSON's value back and is saved, its JSON unchanged; one with unsaved edits is listed with every key a conflict; the new hash is recorded |
+| `ClassGuard` | (Manual) a save after a class change and before the check does not write the JSON, lists the asset without a base and queues the check; the check lists another asset with a `Json` key and records the class change in the cache; saving a listed asset does not write the JSON; Apply and Save restores the old value |
 
-What the tests do **not** cover: the start-up sync (the subsystem tests call `SyncFromJson` themselves), changed after review
+The class tests change the CDO of the test class and give the assets the new value by hand, as reinstancing would, and restore the
+CDO afterwards.
+
+What the tests do **not** cover: the start-up sync (the subsystem tests call `SyncFromJson` themselves), the Blueprint compile and
+Live Coding triggers of the class check, changed after review
 through the subsystem, the automatic apply's checks for the undo history, undo and redo, rename, delete, the toasts, the tab and
 the commandlet. [ManualTests.md](ManualTests.md) covers those by hand.
 
@@ -881,6 +999,22 @@ If the teammate committed both but they disagree, both hashes changed: pending w
 2. A teammate pulls both files: they match. If they pull only the `.uasset`, the JSON names the old class: listed as "class
    differs", with the keys as `Asset` changes. All from Asset and Apply (or saving the asset) fixes it.
 3. If the JSON also changed, there is no base: every key is a conflict and nothing is applied automatically.
+
+### A class default changes
+
+1. You change the default of `FlickerSpeed` in `ULampData`'s constructor and press Ctrl+Alt+F11. Live Coding rebuilds the CDO and
+   gives every loaded lamp that had the old default the new one; the assets on disk would load with it too.
+2. `ReloadCompleteDelegate` → `QueueClassCheck` → next tick `RunClassCheck` → `ULampData`'s hash differs from the recorded one.
+3. Each lamp whose JSON and `.uasset` are as last synced is compared with its JSON. Those that had the old default now differ in
+   `FlickerSpeed`: listed with the asset as the base, so the key is a `Json` change. In Automatic mode they are applied (back to the old
+   value) and saved; their `.uasset` files now store the value, and their JSON files do not change. The new hash is recorded.
+4. You commit the C++ change with the re-saved `.uasset` files. A teammate who pulls everything gets matching files; one whose editor
+   starts with the new code but old `.uasset` files gets the same check at start-up.
+
+A new lamp gets the new default. To change existing lamps too, change their JSON (or the assets, which writes it).
+
+For a data asset Blueprint class the trigger is the compile; a save of a lamp between the compile and the check hits the class guard
+in `OnPackageSaved`.
 
 ### The pull happens with the editor open
 
@@ -940,6 +1074,7 @@ package. A Refresh before the reload compares the file with the old in-memory va
 | Synced | `{H, A}` | no | no | no | writes (guard if the file's hash ≠ H) |
 | Pending with base | `{H, A, pending}` | yes | yes | no | skipped with a toast, unless the file's hash is still H (then written) |
 | Pending without base | `{H or "", A or "", pending}` | no | yes | no | skipped with a toast, unless the file's hash is still H |
+| Pending for a class change | `{H, A, pending, class}` | yes (none if the asset was dirty) | yes | no | skipped with a toast, even though the file's hash is still H |
 | Resolved | `{H, A}` | no | no | yes | writes if the file is still the reviewed one; otherwise pending with the reviewed file as base, and a toast |
 | Undone | `{H, A, pending}` | as before the apply | yes | no (in `Undone`) | skipped with a toast, as for pending |
 
@@ -975,12 +1110,19 @@ is never skipped by the hash check.
 - *`.uasset` changed, JSON not* (committed alone, or saved while the plugin was off): detected at start-up through the saved hash.
   Listed as **asset changed** if the values differ, in both modes, and never applied automatically. Recorded silently if the values
   are equal.
-- *Change to the class defaults* (in C++ or the data asset's Blueprint class): the `.uasset` does not change, so nothing is
-  detected. The document holds only the asset's overrides, so it stays correct, except when:
-  - the class default now equals an override: the key is still listed but is no longer an override (applying it changes nothing);
-  - the class removed or renamed an overridden property: the key is unknown, and applying the file fails.
-
-  These last until the asset is saved. `-verify` catches them.
+- *Change to the class defaults* (in C++ or the data asset's Blueprint class): found by the class check (see
+  [CheckClasses](#checkclasses-the-class-check)); the assets get their JSON's values back.
+- *A property removed*: the class hash changes; the files still have its key, which `Complete` skips with a warning, so the values
+  match and the files are rewritten without it.
+- *A property added*: the class hash changes; the files lack its key, which `Complete` fills with the default, so the values match
+  and the files are rewritten with it.
+- *A property renamed with a redirect*: the old key is read under the new name, the values match, and the files are rewritten with
+  the new name. Without a redirect it is a removal plus an addition: the old value is lost from the asset, as Unreal itself loses it
+  from the `.uasset`.
+- *Class default changed and the JSON pulled at once* (the editor was closed): the start-up check sees the JSON change first; the
+  class check then skips the asset. The asset is the base, so the class's new defaults are `Json` keys and get the JSON's values.
+- *Class default changed and the `.uasset` pulled at once*: the class check skips the asset; the JSON check lists it as asset changed.
+  Saving the asset (or Write JSON) then writes the new default into the JSON, which is the team rule's expected result.
 - *Cache from an older plugin version* (no `asset` field): the first start adopts the current saved hash for entries whose JSON
   matches. A `.uasset` that changed before that first start is not noticed.
 - *Loaded, dirty package at Refresh*: the saved hash is taken from the package in memory, not from the file. A `.uasset` replaced on
@@ -990,8 +1132,9 @@ is never skipped by the hash check.
 
 - *One bad value*: nothing in that asset is applied, it stays pending, and the Output Log lists the problems. Other assets in the
   same batch are still applied.
-- *Unknown key in the JSON* (e.g. a renamed property): using JSON for it, the apply fails. Using the asset, the apply succeeds, and
-  the next save removes the key from the JSON.
+- *Unknown key in the JSON* (e.g. a removed property): skipped with a warning, also by `-import`. The next save removes the key
+  from the JSON.
+- *Key of the wrong case*: shown as a difference; applying it fails with "did you mean". Use the asset's value, or fix the file.
 - *Every key uses the asset*: the asset keeps every value, and the JSON is overwritten at once (asset not dirty) or on the next
   save (Apply and Save: at once).
 - *Apply and Save, then Ctrl+Z*: the save already wrote the merged JSON and cleared `Resolved`, so the undo is an ordinary edit.
@@ -1019,6 +1162,8 @@ is never skipped by the hash check.
 - *Apply, then Refresh with nothing new*: the asset is skipped; it is not listed again.
 
 **Saving**
+
+- *Saved after a class change, before the class check ran*: the class guard lists the asset without a base and queues the check.
 
 - *Save All while assets are pending*: each pending asset is saved, but its JSON is not written, and there is one toast per asset.
 - *Asset saved with unsaved edits made after the JSON changed*: the save guard makes it pending without a base. You see every
@@ -1068,10 +1213,9 @@ where noted.
    guard.
 3. **The tab's values are not live** while you edit the asset (see [2.8](#28-the-json-sync-tab-sjsonsyncpanel)).
 4. **A new pending toast, and a new missing-pairs toast, on every Refresh** while anything is pending or missing.
-5. **Some class changes leave the JSON out of date.** Editing a class default does not change the `.uasset`. The JSON lists only
-   the overrides, so it usually stays correct. The exceptions (the class default now matches an override, an overridden property
-   was removed or renamed) go unnoticed until the asset is saved. Both are harmless or fail loudly. Run `-verify` in CI to catch
-   them.
+5. **A class default change re-saves assets.** Every asset that had the old default stores the old value in its `.uasset` after the
+   class check (in Automatic mode at once, on each machine whose `.uasset` files are older than the change). Commit them with the
+   change (the README's team rule); `-verify` in CI catches an asset that was left out.
 6. **A changed `.uasset` is loaded at start-up** to compare it. After pulling many assets, start-up is slower, once.
 7. **Instanced sub-objects are not in the JSON.** Their changes live in the `.uasset` only, so a JSON merge cannot carry them, and
    a `.uasset` change to them alone shows nothing in the tab.

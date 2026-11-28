@@ -537,6 +537,11 @@ void SJsonSyncPanel::Refresh()
 				Item->Status = FText::Format(LOCTEXT("StatusOutOfDate", "{0} keys, asset changed"), FText::AsNumber(View.Keys.Num()));
 				Item->bProblem = true;
 			}
+			else if (View.bClassChanged)
+			{
+				Item->Status = FText::Format(LOCTEXT("StatusClassChanged", "{0} keys, class defaults changed"), FText::AsNumber(View.Keys.Num()));
+				Item->bProblem = !View.bHasBase;
+			}
 			else if (View.Keys.ContainsByPredicate([](const FKeyDiff& Diff) { return Diff.Change == EKeyChange::Both; }))
 			{
 				Item->Status = FText::Format(LOCTEXT("StatusConflict", "{0} keys, conflicts"), FText::AsNumber(View.Keys.Num()));
@@ -585,6 +590,7 @@ void SJsonSyncPanel::RefreshKeys()
 	SelectedError.Reset();
 	bSelectedHasBase = false;
 	bSelectedOutOfDate = false;
+	bSelectedClassChanged = false;
 	SelectedJsonParent.Reset();
 	SelectedAssetParent.Reset();
 
@@ -595,6 +601,7 @@ void SJsonSyncPanel::RefreshKeys()
 		SelectedError = View.Error;
 		bSelectedHasBase = View.bHasBase;
 		bSelectedOutOfDate = View.IsJsonOutOfDate();
+		bSelectedClassChanged = View.bClassChanged;
 		SelectedJsonParent = View.JsonParent;
 		SelectedAssetParent = View.AssetParent;
 
@@ -742,6 +749,14 @@ FText SJsonSyncPanel::GetDetailText() const
 	{
 		return FText::Format(LOCTEXT("DetailOutOfDate", "{0}\nThe asset changed, but its JSON did not (e.g. the .uasset was committed without its JSON, or saved while the plugin was off). The JSON is the source of truth, so this is never fixed automatically: Write JSON keeps the asset's values, Apply JSON reverts the asset to the JSON."),
 			FText::FromString(SelectedPackage));
+	}
+	if (bSelectedClassChanged)
+	{
+		return bSelectedHasBase
+			? FText::Format(LOCTEXT("DetailClassChanged", "{0}\nThe defaults of the asset's class changed (in C++ or in its Blueprint), and the asset took the new values where it had the old defaults. The JSON is the source of truth and holds every value, so applying it keeps the asset's values as they were; they are then stored in the .uasset. To give the asset the new defaults instead, take the asset's values (All from Asset, or Write JSON)."),
+				FText::FromString(SelectedPackage))
+			: FText::Format(LOCTEXT("DetailClassChangedNoBase", "{0}\nThe defaults of the asset's class changed, but the asset also has unsaved changes (or was saved before the class check), so it is unknown which values came from the class: every key is a conflict. Choose a source for each: the JSON keeps the values as they were, the asset has the new defaults and your edits."),
+				FText::FromString(SelectedPackage));
 	}
 	if (!bSelectedHasBase)
 	{

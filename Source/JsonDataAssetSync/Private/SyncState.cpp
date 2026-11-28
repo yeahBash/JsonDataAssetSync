@@ -82,7 +82,13 @@ EBaseSource ChooseBase(const FBaseInputs& In)
 	}
 	if (!In.bJsonChanged)
 	{
-		// The file is what was synced last, so whatever differs was changed in the asset, even if it is dirty or its class changed.
+		if (In.bClassChanged && !In.bAssetChanged)
+		{
+			// Neither file changed, the class defaults did: the asset took new defaults, and the JSON's values win. Unless the asset has
+			// unsaved edits or names another class, which make it unknown where a difference came from.
+			return In.bAssetDirty || In.bParentDiffers ? EBaseSource::None : EBaseSource::Current;
+		}
+		// The file is what was synced last, so whatever differs was changed in the asset, even if it is dirty or names another class.
 		return EBaseSource::File;
 	}
 	if (In.bParentDiffers || In.bAssetChanged || In.bAssetDirty)
@@ -116,13 +122,13 @@ FAssetDefaults TakeKeys(const FAssetDefaults& Current, const FAssetDefaults& Sou
 	FAssetDefaults Result = Current;
 	for (const FString& Key : Keys)
 	{
-		if (const FString* Value = Source.Self.Find(Key))
+		if (const FString* Value = Source.Values.Find(Key))
 		{
-			Result.Self.Add(Key, *Value);
+			Result.Values.Add(Key, *Value);
 		}
 		else
 		{
-			Result.Self.Remove(Key);
+			Result.Values.Remove(Key);
 		}
 	}
 	return Result;
@@ -137,6 +143,7 @@ bool FSyncCache::Load(const FString& InDir)
 {
 	Dir = InDir;
 	Entries.Reset();
+	ClassHashes.Reset();
 	const FString Path = FPaths::Combine(Dir, TEXT("cache.json"));
 	if (!FPaths::FileExists(Path))
 	{
@@ -170,7 +177,21 @@ bool FSyncCache::Load(const FString& InDir)
 		(*Item)->TryGetStringField(TEXT("json"), Entry.JsonHash);
 		(*Item)->TryGetStringField(TEXT("asset"), Entry.AssetHash);
 		(*Item)->TryGetBoolField(TEXT("pending"), Entry.bPending);
+		(*Item)->TryGetBoolField(TEXT("class"), Entry.bClassChanged);
 		Entries.Add(Pair.Key, MoveTemp(Entry));
+	}
+	// Optional: a cache written before class checks existed has none, and each class is then just recorded at the next check.
+	const TSharedPtr<FJsonObject>* Classes = nullptr;
+	if (Root->TryGetObjectField(TEXT("classes"), Classes))
+	{
+		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Classes)->Values)
+		{
+			FString Hash;
+			if (Pair.Value->TryGetString(Hash))
+			{
+				ClassHashes.Add(Pair.Key, Hash);
+			}
+		}
 	}
 	return true;
 }
@@ -195,11 +216,24 @@ bool FSyncCache::Save() const
 		{
 			Item->SetBoolField(TEXT("pending"), true);
 		}
+		if (Entry.bPending && Entry.bClassChanged)
+		{
+			Item->SetBoolField(TEXT("class"), true);
+		}
 		Items->SetObjectField(Name, Item);
+	}
+	TArray<FString> ClassPaths;
+	ClassHashes.GetKeys(ClassPaths);
+	ClassPaths.Sort();
+	const TSharedRef<FJsonObject> Classes = MakeShared<FJsonObject>();
+	for (const FString& ClassPath : ClassPaths)
+	{
+		Classes->SetStringField(ClassPath, ClassHashes[ClassPath]);
 	}
 	const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetNumberField(TEXT("version"), CacheVersion);
 	Root->SetObjectField(TEXT("entries"), Items);
+	Root->SetObjectField(TEXT("classes"), Classes);
 
 	FString Text;
 	if (!FJsonSerializer::Serialize(Root, TJsonWriterFactory<>::Create(&Text)))
