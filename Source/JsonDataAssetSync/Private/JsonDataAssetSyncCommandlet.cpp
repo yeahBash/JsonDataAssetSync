@@ -109,7 +109,7 @@ namespace
 				++Failures;
 				continue;
 			}
-			FAssetDefaults OnDisk;
+			FAssetDocument OnDisk;
 			FString Error;
 			if (!LoadFile(Path, OnDisk, Error))
 			{
@@ -146,7 +146,7 @@ namespace
 		struct FEntry
 		{
 			UObject* Asset;
-			FAssetDefaults Doc;
+			FAssetDocument Doc;
 		};
 		TArray<FEntry> Entries;
 		for (const FString& File : FindJsonFiles(JsonRoot, Dir))
@@ -158,7 +158,7 @@ namespace
 				++Failures;
 				continue;
 			}
-			FAssetDefaults Doc;
+			FAssetDocument Doc;
 			FString Error;
 			if (!LoadFile(File, Doc, Error))
 			{

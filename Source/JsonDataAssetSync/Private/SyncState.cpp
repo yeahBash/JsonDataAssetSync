@@ -13,7 +13,7 @@ namespace JsonDataAssetSync
 {
 namespace
 {
-	constexpr int32 CacheVersion = 2;
+	constexpr int32 CacheVersion = 3;
 
 	bool SameValue(const FString* A, const FString* B)
 	{
@@ -30,11 +30,11 @@ namespace
 	}
 }
 
-TArray<FKeyDiff> DiffKeys(const FAssetDefaults* Base, const FAssetDefaults& File, const FAssetDefaults& Current)
+TArray<FKeyDiff> DiffKeys(const FAssetDocument* Base, const FAssetDocument& File, const FAssetDocument& Current)
 {
-	const TMap<FString, FString> FlatFile = Flatten(File);
-	const TMap<FString, FString> FlatCurrent = Flatten(Current);
-	const TMap<FString, FString> FlatBase = Base ? Flatten(*Base) : TMap<FString, FString>();
+	const TMap<FString, FString>& FlatFile = File.Values;
+	const TMap<FString, FString>& FlatCurrent = Current.Values;
+	const TMap<FString, FString> FlatBase = Base ? Base->Values : TMap<FString, FString>();
 
 	TSet<FString> Keys;
 	for (const TPair<FString, FString>& Pair : FlatFile) { Keys.Add(Pair.Key); }
@@ -86,12 +86,12 @@ EBaseSource ChooseBase(const FBaseInputs& In)
 		{
 			// Neither file changed, the class defaults did: the asset took new defaults, and the JSON's values win. Unless the asset has
 			// unsaved edits or names another class, which make it unknown where a difference came from.
-			return In.bAssetDirty || In.bParentDiffers ? EBaseSource::None : EBaseSource::Current;
+			return In.bAssetDirty || In.bClassDiffers ? EBaseSource::None : EBaseSource::Current;
 		}
 		// The file is what was synced last, so whatever differs was changed in the asset, even if it is dirty or names another class.
 		return EBaseSource::File;
 	}
-	if (In.bParentDiffers || In.bAssetChanged || In.bAssetDirty)
+	if (In.bClassDiffers || In.bAssetChanged || In.bAssetDirty)
 	{
 		// Both sides moved since the last sync, or the JSON's values are relative to another class.
 		return EBaseSource::None;
@@ -99,9 +99,9 @@ EBaseSource ChooseBase(const FBaseInputs& In)
 	return EBaseSource::Current;
 }
 
-bool CanAutoApply(bool bHasBase, bool bParentDiffers, const TArray<FKeyDiff>& Keys)
+bool CanAutoApply(bool bHasBase, bool bClassDiffers, const TArray<FKeyDiff>& Keys)
 {
-	if (!bHasBase || bParentDiffers)
+	if (!bHasBase || bClassDiffers)
 	{
 		return false;
 	}
@@ -117,9 +117,9 @@ bool CanAutoApply(bool bHasBase, bool bParentDiffers, const TArray<FKeyDiff>& Ke
 	return bAnyJson;
 }
 
-FAssetDefaults TakeKeys(const FAssetDefaults& Current, const FAssetDefaults& Source, const TArray<FString>& Keys)
+FAssetDocument TakeKeys(const FAssetDocument& Current, const FAssetDocument& Source, const TArray<FString>& Keys)
 {
-	FAssetDefaults Result = Current;
+	FAssetDocument Result = Current;
 	for (const FString& Key : Keys)
 	{
 		if (const FString* Value = Source.Values.Find(Key))
@@ -159,7 +159,7 @@ bool FSyncCache::Load(const FString& InDir)
 	const TSharedPtr<FJsonObject>* Items = nullptr;
 	if (!Root->TryGetNumberField(TEXT("version"), Version) || Version != CacheVersion)
 	{
-		// An older plugin's cache: its hashes are of schema 1 files, which no longer load. Start over.
+		// An older plugin's cache: its hashes and bases are of files in an older format, which no longer load. Start over.
 		return true;
 	}
 	if (!Root->TryGetObjectField(TEXT("entries"), Items))
@@ -180,7 +180,6 @@ bool FSyncCache::Load(const FString& InDir)
 		(*Item)->TryGetBoolField(TEXT("class"), Entry.bClassChanged);
 		Entries.Add(Pair.Key, MoveTemp(Entry));
 	}
-	// Optional: a cache written before class checks existed has none, and each class is then just recorded at the next check.
 	const TSharedPtr<FJsonObject>* Classes = nullptr;
 	if (Root->TryGetObjectField(TEXT("classes"), Classes))
 	{
@@ -268,12 +267,12 @@ FString FSyncCache::GetBasePath(const FString& PackageName) const
 	return GetJsonPath(FPaths::Combine(Dir, TEXT("Base")), PackageName);
 }
 
-bool FSyncCache::SaveBase(const FString& PackageName, const FAssetDefaults& Base) const
+bool FSyncCache::SaveBase(const FString& PackageName, const FAssetDocument& Base) const
 {
 	return FFileHelper::SaveStringToFile(ToJson(Base), *GetBasePath(PackageName), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 }
 
-bool FSyncCache::LoadBase(const FString& PackageName, FAssetDefaults& OutBase) const
+bool FSyncCache::LoadBase(const FString& PackageName, FAssetDocument& OutBase) const
 {
 	FString Error;
 	return LoadFile(GetBasePath(PackageName), OutBase, Error);

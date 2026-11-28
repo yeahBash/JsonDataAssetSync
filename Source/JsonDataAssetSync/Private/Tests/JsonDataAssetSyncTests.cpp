@@ -84,9 +84,9 @@ namespace JsonDataAssetSync::Tests
 		}
 	};
 
-	FAssetDefaults MakeDoc(const UObject* Asset)
+	FAssetDocument MakeDoc(const UObject* Asset)
 	{
-		FAssetDefaults Doc;
+		FAssetDocument Doc;
 		Doc.Asset = Asset->GetPackage()->GetName();
 		return Doc;
 	}
@@ -120,7 +120,7 @@ namespace JsonDataAssetSync::Tests
 		return !Result.HasErrors();
 	}
 
-	bool ImportOk(FAutomationTestBase& Test, UObject* Asset, const FAssetDefaults& Doc)
+	bool ImportOk(FAutomationTestBase& Test, UObject* Asset, const FAssetDocument& Doc)
 	{
 		return ReportErrors(Test, Import(Asset, Doc));
 	}
@@ -143,7 +143,7 @@ namespace JsonDataAssetSync::Tests
 	FString JoinCapturedKeys(UObject* Asset)
 	{
 		TArray<FString> Keys;
-		Flatten(Capture(Asset)).GetKeys(Keys);
+		Capture(Asset).Values.GetKeys(Keys);
 		Keys.Sort();
 		return FString::Join(Keys, TEXT(","));
 	}
@@ -160,9 +160,9 @@ using namespace JsonDataAssetSync::Tests;
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FJsonDataAssetSyncFormatTest, "JsonDataAssetSync.Format", TestFlags)
 bool FJsonDataAssetSyncFormatTest::RunTest(const FString&)
 {
-	FAssetDefaults Doc;
+	FAssetDocument Doc;
 	Doc.Asset = TEXT("/Game/A/DA_B");
-	Doc.Parent = TEXT("/Script/Engine.PrimaryDataAsset");
+	Doc.Class = TEXT("/Script/Engine.PrimaryDataAsset");
 	Doc.Values.Add(TEXT("b"), TEXT("Quote \" back \\ tab \t"));
 	Doc.Values.Add(TEXT("Z"), TEXT("(1,2)"));
 	Doc.Values.Add(TEXT("a"), TEXT("1.0"));
@@ -175,7 +175,7 @@ bool FJsonDataAssetSyncFormatTest::RunTest(const FString&)
 	{
 		// Field names with their colon, so that a value cannot match.
 		TArray<int32> Positions;
-		for (const TCHAR* Field : { TEXT("\"schema\":"), TEXT("\"asset\":"), TEXT("\"parent\":"), TEXT("\"values\":") })
+		for (const TCHAR* Field : { TEXT("\"schema\":"), TEXT("\"asset\":"), TEXT("\"class\":"), TEXT("\"values\":") })
 		{
 			Positions.Add(Json.Find(Field, ESearchCase::CaseSensitive));
 		}
@@ -188,18 +188,18 @@ bool FJsonDataAssetSyncFormatTest::RunTest(const FString&)
 	}
 	TestTrue(TEXT("Values is the last field"), Json.EndsWith(TEXT("\n    \"b\": \"Quote \\\" back \\\\ tab \\t\"\n  }\n}\n")));
 
-	FAssetDefaults Parsed;
+	FAssetDocument Parsed;
 	FString Error;
 	TestTrue(TEXT("Parses its own output"), FromJson(Json, Parsed, Error));
 	TestEqual(TEXT("Round trip is byte-identical"), ToJson(Parsed), Json);
 	TestEqual(TEXT("Escapes survive"), Parsed.Values.FindRef(TEXT("b")), FString(TEXT("Quote \" back \\ tab \t")));
 
-	const FString Empty = ToJson(FAssetDefaults());
+	const FString Empty = ToJson(FAssetDocument());
 	TestTrue(TEXT("Empty values"), Empty.EndsWith(TEXT("\"values\": {}\n}\n")));
 
 	auto Rejects = [this](const TCHAR* What, const FString& Text, const TCHAR* ExpectedMessage = nullptr)
 	{
-		FAssetDefaults Ignored;
+		FAssetDocument Ignored;
 		FString Message;
 		TestFalse(What, FromJson(Text, Ignored, Message));
 		TestFalse(FString(What) + TEXT(" has a message"), Message.IsEmpty());
@@ -209,39 +209,18 @@ bool FJsonDataAssetSyncFormatTest::RunTest(const FString&)
 		}
 	};
 	Rejects(TEXT("Not JSON"), TEXT("{"));
-	Rejects(TEXT("Schema 1"), TEXT("{\"schema\": 1, \"scope\": \"defaults\", \"blueprint\": \"/Game/X\", \"reset\": []}"), TEXT("re-export"));
+	Rejects(TEXT("Schema 1"), TEXT("{\"schema\": 1, \"asset\": \"/Game/X\"}"), TEXT("re-export"));
+	Rejects(TEXT("Schema 2"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": {}}"), TEXT("re-export"));
 	Rejects(TEXT("Future schema"), TEXT("{\"schema\": 4, \"asset\": \"/Game/X\"}"), TEXT("'schema' must be 3"));
-	Rejects(TEXT("Missing asset, schema 3"), TEXT("{\"schema\": 3, \"values\": {}}"));
-	Rejects(TEXT("Overrides belong to schema 2"), TEXT("{\"schema\": 3, \"asset\": \"/Game/X\", \"overrides\": {}}"), TEXT("unknown field 'overrides'"));
+	Rejects(TEXT("Missing asset"), TEXT("{\"schema\": 3, \"values\": {}}"));
+	Rejects(TEXT("Unknown field"), TEXT("{\"schema\": 3, \"asset\": \"/Game/X\", \"parent\": \"/Script/Engine.PrimaryDataAsset\"}"), TEXT("unknown field 'parent'"));
 	Rejects(TEXT("Values not an object"), TEXT("{\"schema\": 3, \"asset\": \"/Game/X\", \"values\": []}"), TEXT("'values' must be an object"));
-	Rejects(TEXT("Number value, schema 3"), TEXT("{\"schema\": 3, \"asset\": \"/Game/X\", \"values\": {\"A\": 2.5}}"), TEXT("values.A"));
-	Rejects(TEXT("Old layout"), TEXT("{\"schema\": 2, \"scope\": \"defaults\", \"asset\": \"/Game/X\", \"defaults\": {}}"), TEXT("unknown field 'scope'"));
-	Rejects(TEXT("Missing asset"), TEXT("{\"schema\": 2, \"overrides\": {}}"));
-	Rejects(TEXT("Reset is no longer a field"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"reset\": []}"));
-	Rejects(TEXT("Unknown field in overrides"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": {\"defaults\": {}}}"), TEXT("unknown field 'overrides.defaults'"));
-	// Blueprint files of older plugin versions: components and widgets are no longer synced.
-	Rejects(TEXT("Components"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": {\"components\": {}}}"), TEXT("unknown field 'overrides.components'"));
-	Rejects(TEXT("Widgets"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": {\"widgets\": {}}}"), TEXT("unknown field 'overrides.widgets'"));
-	Rejects(TEXT("Overrides not an object"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": []}"), TEXT("'overrides' must be an object"));
-	Rejects(TEXT("Self not an object"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": {\"self\": 1}}"), TEXT("'overrides.self' must be an object"));
-	Rejects(TEXT("Number value"), TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"overrides\": {\"self\": {\"A\": 2.5}}}"), TEXT("overrides.self.A"));
+	Rejects(TEXT("Number value"), TEXT("{\"schema\": 3, \"asset\": \"/Game/X\", \"values\": {\"A\": 2.5}}"), TEXT("values.A"));
 	{
-		FAssetDefaults Minimal;
+		FAssetDocument Minimal;
 		FString MinimalError;
-		TestTrue(TEXT("No overrides means nothing overridden"), FromJson(TEXT("{\"schema\": 2, \"asset\": \"/Game/X\"}"), Minimal, MinimalError)
-			&& Minimal.Values.Num() == 0);
 		TestTrue(TEXT("No values means every value is the class default"), FromJson(TEXT("{\"schema\": 3, \"asset\": \"/Game/X\"}"), Minimal, MinimalError)
 			&& Minimal.Values.Num() == 0);
-	}
-	{
-		// A file of the previous plugin version is read; written again, it is schema 3.
-		FAssetDefaults Old;
-		FString OldError;
-		TestTrue(TEXT("Schema 2 is read"), FromJson(TEXT("{\"schema\": 2, \"asset\": \"/Game/X\", \"parent\": \"/Script/Engine.PrimaryDataAsset\", \"overrides\": {\"self\": {\"A\": \"1\"}}}"),
-			Old, OldError));
-		TestEqual(TEXT("Schema 2 values"), Old.Values.FindRef(TEXT("A")), FString(TEXT("1")));
-		TestEqual(TEXT("Schema 2 parent"), Old.Parent, FString(TEXT("/Script/Engine.PrimaryDataAsset")));
-		TestTrue(TEXT("Written as schema 3"), ToJson(Old).Contains(TEXT("\"schema\": 3,")));
 	}
 
 	const FString Root = TEXT("C:/Project/JsonDataAssetSync");
@@ -265,14 +244,14 @@ bool FJsonDataAssetSyncRoundTripTest::RunTest(const FString&)
 	UDataAsset* Asset = Data.Asset;
 
 	// A snapshot: every synced value, also those that are class defaults. Not the class-only Hidden.
-	const FAssetDefaults Initial = Capture(Asset);
+	const FAssetDocument Initial = Capture(Asset);
 	TestEqual(TEXT("New data asset has every synced value"), JoinCapturedKeys(Asset), FString(TEXT("FlickerSpeed,Steps,Tint")));
 	TestEqual(TEXT("A default double"), Initial.Values.FindRef(TEXT("FlickerSpeed")), FString(TEXT("0.000000")));
 	TestEqual(TEXT("An empty array"), Initial.Values.FindRef(TEXT("Steps")), FString());
 	TestEqual(TEXT("Asset package"), Initial.Asset, Asset->GetPackage()->GetName());
-	TestEqual(TEXT("Parent is the asset's class"), Initial.Parent, Data.ClassBlueprint->GeneratedClass->GetPathName());
+	TestEqual(TEXT("The class field is the asset's class"), Initial.Class, Data.ClassBlueprint->GeneratedClass->GetPathName());
 
-	FAssetDefaults Doc = MakeDoc(Asset);
+	FAssetDocument Doc = MakeDoc(Asset);
 	Doc.Values.Add(TEXT("FlickerSpeed"), TEXT("2.5"));
 	Doc.Values.Add(TEXT("Tint"), TEXT("(R=1.0,G=0.5,B=0.25,A=1.0)"));
 	Doc.Values.Add(TEXT("Steps"), TEXT("(1,2,3)"));
@@ -288,11 +267,11 @@ bool FJsonDataAssetSyncRoundTripTest::RunTest(const FString&)
 	TestEqual(TEXT("Tint"), GetTint(Asset), FLinearColor(1.0f, 0.5f, 0.25f, 1.0f));
 	TestEqual(TEXT("Class default untouched"), GetDouble(Data.GetClassDefault(), TEXT("FlickerSpeed")), 0.0);
 
-	const FAssetDefaults Captured = Capture(Asset);
+	const FAssetDocument Captured = Capture(Asset);
 	TestEqual(TEXT("Captured keys"), JoinCapturedKeys(Asset), FString(TEXT("FlickerSpeed,Steps,Tint")));
 
 	const FString Json = ToJson(Captured);
-	FAssetDefaults Parsed;
+	FAssetDocument Parsed;
 	FString Error;
 	TestTrue(TEXT("Parses"), FromJson(Json, Parsed, Error));
 	TestTrue(TEXT("Values equal"), ValuesEqual(Parsed, Captured));
@@ -309,9 +288,9 @@ bool FJsonDataAssetSyncRejectsBadValuesTest::RunTest(const FString&)
 	FTestData Data;
 	UDataAsset* Asset = Data.Asset;
 
-	auto Rejects = [this, Asset](const TCHAR* What, TFunctionRef<void(FAssetDefaults&)> Edit)
+	auto Rejects = [this, Asset](const TCHAR* What, TFunctionRef<void(FAssetDocument&)> Edit)
 	{
-		FAssetDefaults Doc = MakeDoc(Asset);
+		FAssetDocument Doc = MakeDoc(Asset);
 		Doc.Values.Add(TEXT("FlickerSpeed"), TEXT("2.5"));
 		Edit(Doc);
 		const FApplyResult Result = Import(Asset, Doc);
@@ -320,15 +299,15 @@ bool FJsonDataAssetSyncRejectsBadValuesTest::RunTest(const FString&)
 		TestEqual(FString(What) + TEXT(": valid value not applied either"), GetDouble(Asset, TEXT("FlickerSpeed")), 0.0);
 	};
 
-	Rejects(TEXT("Wrong case"), [](FAssetDefaults& Doc) { Doc.Values.Add(TEXT("tint"), TEXT("(R=1.0,G=1.0,B=1.0,A=1.0)")); });
-	Rejects(TEXT("Bad array text"), [](FAssetDefaults& Doc) { Doc.Values.Add(TEXT("Steps"), TEXT("(1,2")); });
-	Rejects(TEXT("Unknown struct field"), [](FAssetDefaults& Doc) { Doc.Values.Add(TEXT("Tint"), TEXT("(X=1)")); });
-	Rejects(TEXT("Trailing text"), [](FAssetDefaults& Doc) { Doc.Values.Add(TEXT("Steps"), TEXT("(1,2) junk")); });
-	Rejects(TEXT("Wrong asset"), [](FAssetDefaults& Doc) { Doc.Asset = TEXT("/Game/Other/DA_Other"); });
+	Rejects(TEXT("Wrong case"), [](FAssetDocument& Doc) { Doc.Values.Add(TEXT("tint"), TEXT("(R=1.0,G=1.0,B=1.0,A=1.0)")); });
+	Rejects(TEXT("Bad array text"), [](FAssetDocument& Doc) { Doc.Values.Add(TEXT("Steps"), TEXT("(1,2")); });
+	Rejects(TEXT("Unknown struct field"), [](FAssetDocument& Doc) { Doc.Values.Add(TEXT("Tint"), TEXT("(X=1)")); });
+	Rejects(TEXT("Trailing text"), [](FAssetDocument& Doc) { Doc.Values.Add(TEXT("Steps"), TEXT("(1,2) junk")); });
+	Rejects(TEXT("Wrong asset"), [](FAssetDocument& Doc) { Doc.Asset = TEXT("/Game/Other/DA_Other"); });
 
 	// A key that is not a synced property (e.g. one that was removed from the class) is skipped with a warning; the rest is applied.
 	{
-		FAssetDefaults Doc = MakeDoc(Asset);
+		FAssetDocument Doc = MakeDoc(Asset);
 		Doc.Values.Add(TEXT("FlickerSpeed"), TEXT("2.5"));
 		Doc.Values.Add(TEXT("NoSuchProperty"), TEXT("1"));
 		Doc.Values.Add(TEXT("Hidden"), TEXT("1.0"));
@@ -353,7 +332,7 @@ bool FJsonDataAssetSyncMissingKeyResetsTest::RunTest(const FString&)
 	TestEqual(TEXT("The asset starts at the class default"), GetDouble(Asset, TEXT("FlickerSpeed")), 7.0);
 	TestEqual(TEXT("A class default is captured"), CapturedValue(Asset, TEXT("FlickerSpeed")), FString(TEXT("7.000000")));
 
-	FAssetDefaults Doc = MakeDoc(Asset);
+	FAssetDocument Doc = MakeDoc(Asset);
 	Doc.Values.Add(TEXT("FlickerSpeed"), TEXT("2.5"));
 	Doc.Values.Add(TEXT("Tint"), TEXT("(R=1.0,G=0.0,B=0.0,A=1.0)"));
 	if (!ImportOk(*this, Asset, Doc))
@@ -362,7 +341,7 @@ bool FJsonDataAssetSyncMissingKeyResetsTest::RunTest(const FString&)
 	}
 
 	// A document without FlickerSpeed: it goes back to the class default, Tint stays.
-	FAssetDefaults Partial = MakeDoc(Asset);
+	FAssetDocument Partial = MakeDoc(Asset);
 	Partial.Values.Add(TEXT("Tint"), TEXT("(R=1.0,G=0.0,B=0.0,A=1.0)"));
 	const FApplyResult Result = Import(Asset, Partial);
 	if (!ReportErrors(*this, Result))
@@ -391,21 +370,21 @@ bool FJsonDataAssetSyncMergeTest::RunTest(const FString&)
 	// changed FlickerSpeed and emptied Steps. Applying the JSON-side keys keeps the local Tint.
 	FTestData Data;
 	UDataAsset* Asset = Data.Asset;
-	FAssetDefaults Start = MakeDoc(Asset);
+	FAssetDocument Start = MakeDoc(Asset);
 	Start.Values.Add(TEXT("FlickerSpeed"), TEXT("2.5"));
 	Start.Values.Add(TEXT("Steps"), TEXT("(1,2)"));
 	if (!ImportOk(*this, Asset, Start))
 	{
 		return false;
 	}
-	const FAssetDefaults Base = Capture(Asset);
+	const FAssetDocument Base = Capture(Asset);
 
-	FAssetDefaults File = Base;
+	FAssetDocument File = Base;
 	File.Values.Add(TEXT("FlickerSpeed"), TEXT("3.000000"));
 	File.Values.Add(TEXT("Steps"), FString());
 
 	SetTint(Asset, FLinearColor(0.0f, 0.0f, 1.0f, 1.0f));
-	const FAssetDefaults Current = Capture(Asset);
+	const FAssetDocument Current = Capture(Asset);
 
 	const TArray<FKeyDiff> Diffs = DiffKeys(&Base, File, Current);
 	TestEqual(TEXT("Differing keys"), JoinKeys(Diffs), FString(TEXT("FlickerSpeed,Steps,Tint")));
@@ -424,7 +403,7 @@ bool FJsonDataAssetSyncMergeTest::RunTest(const FString&)
 			Keys.Add(Diff.Key);
 		}
 	}
-	const FAssetDefaults Merged = TakeKeys(Current, File, Keys);
+	const FAssetDocument Merged = TakeKeys(Current, File, Keys);
 	if (!ReportErrors(*this, Apply(Asset, Merged)))
 	{
 		return false;
@@ -442,7 +421,7 @@ bool FJsonDataAssetSyncMergeTest::RunTest(const FString&)
 		TestTrue(FString::Printf(TEXT("%s is a conflict without a base"), *Diff.Key), Diff.Change == EKeyChange::Both && !Diff.TakeJsonByDefault());
 	}
 	// Changed on both sides to different values: a conflict.
-	FAssetDefaults Both = File;
+	FAssetDocument Both = File;
 	Both.Values.Add(TEXT("Tint"), TEXT("(R=0.0,G=1.0,B=0.0,A=1.0)"));
 	const FKeyDiff* TintBoth = FindDiff(DiffKeys(&Base, Both, Current), TEXT("Tint"));
 	TestTrue(TEXT("Both sides changed Tint"), TintBoth && TintBoth->Change == EKeyChange::Both);
@@ -452,28 +431,26 @@ bool FJsonDataAssetSyncMergeTest::RunTest(const FString&)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FJsonDataAssetSyncTakeKeysTest, "JsonDataAssetSync.TakeKeys", TestFlags)
 bool FJsonDataAssetSyncTakeKeysTest::RunTest(const FString&)
 {
-	FAssetDefaults Current;
+	FAssetDocument Current;
 	Current.Asset = TEXT("/Game/X");
 	Current.Values.Add(TEXT("Keep"), TEXT("1"));
 	Current.Values.Add(TEXT("Remove"), TEXT("1"));
 
-	FAssetDefaults Source;
+	FAssetDocument Source;
 	Source.Values.Add(TEXT("Keep"), TEXT("2"));
 	Source.Values.Add(TEXT("Add"), TEXT("3"));
 
-	const FAssetDefaults Result = TakeKeys(Current, Source, { TEXT("Add"), TEXT("Remove") });
+	const FAssetDocument Result = TakeKeys(Current, Source, { TEXT("Add"), TEXT("Remove") });
 	TestEqual(TEXT("Untaken key keeps the current value"), Result.Values.FindRef(TEXT("Keep")), FString(TEXT("1")));
 	TestEqual(TEXT("Taken key added"), Result.Values.FindRef(TEXT("Add")), FString(TEXT("3")));
 	TestFalse(TEXT("Taken key missing from the source is removed"), Result.Values.Contains(TEXT("Remove")));
 	TestEqual(TEXT("Asset field kept"), Result.Asset, Current.Asset);
 
-	FAssetDefaults Renamed = Current;
+	FAssetDocument Renamed = Current;
 	Renamed.Asset = TEXT("/Game/Y");
-	Renamed.Parent = TEXT("/Script/Engine.PrimaryDataAsset");
-	TestTrue(TEXT("ValuesEqual ignores asset and parent"), ValuesEqual(Current, Renamed));
+	Renamed.Class = TEXT("/Script/Engine.PrimaryDataAsset");
+	TestTrue(TEXT("ValuesEqual ignores asset and class"), ValuesEqual(Current, Renamed));
 	TestFalse(TEXT("ValuesEqual sees values"), ValuesEqual(Current, Result));
-	TestEqual(TEXT("Flatten keys"), FString::Join([&] { TArray<FString> Keys; Flatten(Current).GetKeys(Keys); Keys.Sort(); return Keys; }(), TEXT(",")),
-		FString(TEXT("Keep,Remove")));
 	return true;
 }
 
@@ -483,16 +460,16 @@ bool FJsonDataAssetSyncChangedAfterReviewTest::RunTest(const FString&)
 	// The subsystem's case: the user reviewed file Reviewed, took Speed from it and kept the asset's Tint, then the file changed
 	// again (Updated) before the save. With the reviewed file as the base, the new change is a JSON change and the kept value an
 	// asset change, so the user's decision stands and Automatic mode may apply the new change.
-	FAssetDefaults Reviewed;
+	FAssetDocument Reviewed;
 	Reviewed.Asset = TEXT("/Game/X");
 	Reviewed.Values.Add(TEXT("Speed"), TEXT("2"));
 	Reviewed.Values.Add(TEXT("Tint"), TEXT("Red"));
 	Reviewed.Values.Add(TEXT("Size"), TEXT("1"));
 
-	FAssetDefaults Asset = Reviewed;
+	FAssetDocument Asset = Reviewed;
 	Asset.Values.Add(TEXT("Tint"), TEXT("Blue"));
 
-	FAssetDefaults Updated = Reviewed;
+	FAssetDocument Updated = Reviewed;
 	Updated.Values.Add(TEXT("Size"), TEXT("5"));
 
 	const TArray<FKeyDiff> Diffs = DiffKeys(&Reviewed, Updated, Asset);
@@ -504,7 +481,7 @@ bool FJsonDataAssetSyncChangedAfterReviewTest::RunTest(const FString&)
 	TestTrue(TEXT("Automatic mode may apply it"), CanAutoApply(true, false, Diffs));
 
 	// The new file also changed the kept key: a conflict, left for the user.
-	FAssetDefaults Clash = Updated;
+	FAssetDocument Clash = Updated;
 	Clash.Values.Add(TEXT("Tint"), TEXT("Green"));
 	const TArray<FKeyDiff> ClashDiffs = DiffKeys(&Reviewed, Clash, Asset);
 	const FKeyDiff* TintClash = FindDiff(ClashDiffs, TEXT("Tint"));
@@ -512,7 +489,7 @@ bool FJsonDataAssetSyncChangedAfterReviewTest::RunTest(const FString&)
 	TestFalse(TEXT("Automatic mode leaves a conflict"), CanAutoApply(true, false, ClashDiffs));
 
 	// The new file changed a key the user took from the reviewed file (e.g. a teammate reverted it): a JSON change, ticked.
-	FAssetDefaults Reverted = Reviewed;
+	FAssetDocument Reverted = Reviewed;
 	Reverted.Values.Add(TEXT("Speed"), TEXT("1"));
 	const FKeyDiff* Speed = FindDiff(DiffKeys(&Reviewed, Reverted, Asset), TEXT("Speed"));
 	TestTrue(TEXT("Reverted key is a JSON change"), Speed && Speed->Change == EKeyChange::Json);
@@ -531,7 +508,7 @@ bool FJsonDataAssetSyncCacheTest::RunTest(const FString&)
 	Cache.Set(TEXT("/Game/C"), { TEXT("j3"), FString(), false, true });
 	Cache.SetClassHash(TEXT("/Script/Game.UMyData"), TEXT("h1"));
 	Cache.Set(TEXT("/Game/A"), { TEXT("j1"), TEXT("a1"), false });
-	FAssetDefaults Base;
+	FAssetDocument Base;
 	Base.Asset = TEXT("/Game/B");
 	Base.Values.Add(TEXT("Speed"), TEXT("1.0"));
 	TestTrue(TEXT("Base saves"), Cache.SaveBase(TEXT("/Game/B"), Base));
@@ -550,16 +527,16 @@ bool FJsonDataAssetSyncCacheTest::RunTest(const FString&)
 	TestTrue(TEXT("Class hashes round trip"), ClassHash && *ClassHash == TEXT("h1"));
 	TestNull(TEXT("Unknown class"), Loaded.FindClassHash(TEXT("/Script/Game.UOther")));
 	TestEqual(TEXT("Pending packages"), FString::Join(Loaded.GetPendingPackages(), TEXT(",")), FString(TEXT("/Game/B")));
-	FAssetDefaults LoadedBase;
+	FAssetDocument LoadedBase;
 	TestTrue(TEXT("Base loads"), Loaded.LoadBase(TEXT("/Game/B"), LoadedBase) && ValuesEqual(LoadedBase, Base));
 	Loaded.Remove(TEXT("/Game/B"));
 	TestFalse(TEXT("Remove deletes the base"), Loaded.LoadBase(TEXT("/Game/B"), LoadedBase));
 
-	FFileHelper::SaveStringToFile(TEXT("{\"version\": 1, \"entries\": {\"/Game/A\": {\"json\": \"x\", \"asset\": \"y\"}}}"), *Path);
+	FFileHelper::SaveStringToFile(TEXT("{\"version\": 2, \"entries\": {\"/Game/A\": {\"json\": \"x\", \"asset\": \"y\"}}}"), *Path);
 	TestTrue(TEXT("Old cache version loads"), Loaded.Load(Dir));
 	TestEqual(TEXT("Old cache version is dropped"), Loaded.Num(), 0);
 	TestNull(TEXT("Its class hashes too"), Loaded.FindClassHash(TEXT("/Script/Game.UMyData")));
-	FFileHelper::SaveStringToFile(TEXT("{\"version\": 2, \"entries\": {\"/Game/A\": {\"json\": \"x\"}}}"), *Path);
+	FFileHelper::SaveStringToFile(TEXT("{\"version\": 3, \"entries\": {\"/Game/A\": {\"json\": \"x\"}}}"), *Path);
 	TestTrue(TEXT("A cache without class hashes loads"), Loaded.Load(Dir) && Loaded.Num() == 1 && !Loaded.FindClassHash(TEXT("/Script/Game.UMyData")));
 	FFileHelper::SaveStringToFile(TEXT("{ broken"), *Path);
 	TestFalse(TEXT("Broken cache reports failure"), Loaded.Load(Dir));
@@ -589,7 +566,7 @@ bool FJsonDataAssetSyncBaseChoiceTest::RunTest(const FString&)
 	AssetOnly.bAssetChanged = true;
 	TestTrue(TEXT("Asset changed, JSON not: base is the file (JSON out of date)"), ChooseBase(AssetOnly) == EBaseSource::File);
 	AssetOnly.bAssetDirty = true;
-	AssetOnly.bParentDiffers = true;
+	AssetOnly.bClassDiffers = true;
 	TestTrue(TEXT("Unchanged JSON is the base even if the asset is dirty or its class changed"), ChooseBase(AssetOnly) == EBaseSource::File);
 
 	// The class defaults changed and neither file did: the asset's differences came from the class, and the JSON's values win.
@@ -601,7 +578,7 @@ bool FJsonDataAssetSyncBaseChoiceTest::RunTest(const FString&)
 	ClassDirty.bAssetDirty = true;
 	TestTrue(TEXT("Class changed, unsaved edits: no base"), ChooseBase(ClassDirty) == EBaseSource::None);
 	FBaseInputs ClassOther = ClassOnly;
-	ClassOther.bParentDiffers = true;
+	ClassOther.bClassDiffers = true;
 	TestTrue(TEXT("Class changed, other class: no base"), ChooseBase(ClassOther) == EBaseSource::None);
 	FBaseInputs ClassAndAsset = ClassOnly;
 	ClassAndAsset.bAssetChanged = true;
@@ -617,7 +594,7 @@ bool FJsonDataAssetSyncBaseChoiceTest::RunTest(const FString&)
 	Dirty.bAssetDirty = true;
 	TestTrue(TEXT("JSON changed, unsaved edits: no base"), ChooseBase(Dirty) == EBaseSource::None);
 	FBaseInputs OtherClass = JsonOnly;
-	OtherClass.bParentDiffers = true;
+	OtherClass.bClassDiffers = true;
 	TestTrue(TEXT("JSON changed, other class: no base"), ChooseBase(OtherClass) == EBaseSource::None);
 
 	// Automatic mode applies on its own only when the JSON changed something and nothing is in doubt.
@@ -639,10 +616,10 @@ bool FJsonDataAssetSyncBaseChoiceTest::RunTest(const FString&)
 	TestFalse(TEXT("No auto-apply without keys"), CanAutoApply(true, false, {}));
 
 	// A JSON that is only out of date: with the file as base, every difference is an asset change and nothing is ticked.
-	FAssetDefaults File;
+	FAssetDocument File;
 	File.Values.Add(TEXT("Speed"), TEXT("1.0"));
 	File.Values.Add(TEXT("Removed"), TEXT("2"));
-	FAssetDefaults Current;
+	FAssetDocument Current;
 	Current.Values.Add(TEXT("Speed"), TEXT("5.0"));
 	Current.Values.Add(TEXT("Added"), TEXT("3"));
 	const TArray<FKeyDiff> Diffs = DiffKeys(&File, File, Current);
@@ -657,12 +634,12 @@ bool FJsonDataAssetSyncCompleteTest::RunTest(const FString&)
 	FTestData Data(7.0);
 	UDataAsset* Asset = Data.Asset;
 
-	// A file that lacks keys (hand-written, from schema 2, or older than a property): they are filled in with the class defaults.
-	FAssetDefaults Partial = MakeDoc(Asset);
+	// A file that lacks keys (hand-written, or older than a property): they are filled in with the class defaults.
+	FAssetDocument Partial = MakeDoc(Asset);
 	Partial.Values.Add(TEXT("Tint"), TEXT("(R=1.000000,G=0.000000,B=0.000000,A=1.000000)"));
 	Partial.Values.Add(TEXT("NoSuchProperty"), TEXT("1"));
 	FApplyResult Issues;
-	const FAssetDefaults Completed = Complete(Asset, Partial, &Issues);
+	const FAssetDocument Completed = Complete(Asset, Partial, &Issues);
 	TestEqual(TEXT("Completed keys"), FString::Join([&] { TArray<FString> Keys; Completed.Values.GetKeys(Keys); Keys.Sort(); return Keys; }(), TEXT(",")),
 		FString(TEXT("FlickerSpeed,Steps,Tint")));
 	TestEqual(TEXT("A missing key is the class default"), Completed.Values.FindRef(TEXT("FlickerSpeed")), FString(TEXT("7.000000")));
@@ -671,10 +648,10 @@ bool FJsonDataAssetSyncCompleteTest::RunTest(const FString&)
 	TestFalse(TEXT("No errors"), Issues.HasErrors());
 	TestTrue(TEXT("The completed file equals the asset after applying it"), ImportOk(*this, Asset, Partial) && ValuesEqual(Completed, Capture(Asset)));
 
-	FAssetDefaults WrongCase = MakeDoc(Asset);
+	FAssetDocument WrongCase = MakeDoc(Asset);
 	WrongCase.Values.Add(TEXT("tint"), TEXT("(R=1.000000,G=1.000000,B=1.000000,A=1.000000)"));
 	FApplyResult CaseIssues;
-	const FAssetDefaults CaseCompleted = Complete(Asset, WrongCase, &CaseIssues);
+	const FAssetDocument CaseCompleted = Complete(Asset, WrongCase, &CaseIssues);
 	TestTrue(TEXT("A key of the wrong case is an error"), CaseIssues.HasErrors());
 	TestTrue(TEXT("and is kept, so that it shows as a difference"), CaseCompleted.Values.Contains(TEXT("tint")));
 
@@ -687,10 +664,10 @@ bool FJsonDataAssetSyncCompleteTest::RunTest(const FString&)
 	FCoreRedirects::AddRedirectList(MakeArrayView(&Redirect, 1), Source);
 	ON_SCOPE_EXIT { FCoreRedirects::RemoveRedirectList(MakeArrayView(&Redirect, 1), Source); };
 
-	FAssetDefaults Renamed = MakeDoc(Asset);
+	FAssetDocument Renamed = MakeDoc(Asset);
 	Renamed.Values.Add(TEXT("OldSpeed"), TEXT("3.000000"));
 	FApplyResult RenameIssues;
-	const FAssetDefaults RenameCompleted = Complete(Asset, Renamed, &RenameIssues);
+	const FAssetDocument RenameCompleted = Complete(Asset, Renamed, &RenameIssues);
 	TestEqual(TEXT("Renamed key under the new name"), RenameCompleted.Values.FindRef(TEXT("FlickerSpeed")), FString(TEXT("3.000000")));
 	TestFalse(TEXT("Old name dropped"), RenameCompleted.Values.Contains(TEXT("OldSpeed")));
 	TestEqual(TEXT("A rename is a warning"), RenameIssues.Warnings.Num(), 1);

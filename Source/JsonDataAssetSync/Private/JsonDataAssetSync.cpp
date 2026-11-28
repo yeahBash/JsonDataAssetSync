@@ -75,33 +75,11 @@ namespace
 		void* Memory;
 	};
 
-	/**
-	 * The value a property is diffed against: its value in the archetype, or a default-initialized value if the archetype does not
-	 * have the property.
-	 */
-	class FBaselineValue
+	/** The property's class default: its value in the asset's archetype, the default object of the asset's class. */
+	const void* GetDefaultValue(const FProperty* Property, const UObject* Asset)
 	{
-	public:
-		FBaselineValue(const FProperty* Property, const UObject* Baseline)
-		{
-			const UClass* Owner = Property->GetOwnerClass();
-			if (Baseline && Owner && Baseline->GetClass()->IsChildOf(Owner))
-			{
-				Ptr = Property->ContainerPtrToValuePtr<void>(Baseline);
-			}
-			else
-			{
-				Fallback = MakeUnique<FValueBuffer>(Property);
-				Ptr = Fallback->Get();
-			}
-		}
-
-		const void* Get() const { return Ptr; }
-
-	private:
-		const void* Ptr = nullptr;
-		TUniquePtr<FValueBuffer> Fallback;
-	};
+		return Property->ContainerPtrToValuePtr<void>(Asset->GetArchetype());
+	}
 
 	/** The whole value as property text, not diffed against anything, so that it does not depend on the class defaults. */
 	FString ExportWhole(const FProperty* Property, const void* Value, const UObject* Owner)
@@ -170,7 +148,7 @@ namespace
 	 * The document's values by property name (see Complete): renamed properties under their new name, unknown keys and keys that are
 	 * not synced left out with a warning, keys of the wrong case kept as they are with an error.
 	 */
-	TMap<FString, FString> ResolveValues(const UClass* Class, const FAssetDefaults& Doc, FApplyResult& Issues)
+	TMap<FString, FString> ResolveValues(const UClass* Class, const FAssetDocument& Doc, FApplyResult& Issues)
 	{
 		TMap<FString, FString> Values;
 		for (const FString& Key : SortedKeys(Doc.Values))
@@ -251,8 +229,7 @@ namespace
 	};
 
 	/** Parses one value onto a copy of the class default. Text is null to reset the property to the class default. */
-	void PrepareWrite(const FProperty* Property, const FString* Text, UObject* Asset, const UObject* Baseline, FApplyResult& Result,
-		TArray<FPendingWrite>& Writes)
+	void PrepareWrite(const FProperty* Property, const FString* Text, UObject* Asset, FApplyResult& Result, TArray<FPendingWrite>& Writes)
 	{
 		const FString Key = Property->GetName();
 		FString Error;
@@ -260,10 +237,7 @@ namespace
 		Write.Key = Key;
 		Write.Property = Property;
 		Write.Value = MakeUnique<FValueBuffer>(Property);
-		{
-			const FBaselineValue Base(Property, Baseline);
-			Property->CopyCompleteValue(Write.Value->Get(), Base.Get());
-		}
+		Property->CopyCompleteValue(Write.Value->Get(), GetDefaultValue(Property, Asset));
 		if (Text && !ImportValue(Property, *Text, Write.Value->Get(), Asset, Error))
 		{
 			Result.Errors.Add(FString::Printf(TEXT("%s: %s"), *Key, *Error));
@@ -329,20 +303,14 @@ namespace
 		Out += TEXT("}");
 	}
 
-	/** Path of a field for error messages, e.g. "overrides.self" (schema 2). */
-	FString FieldPath(const FString& Parent, const FString& Name)
-	{
-		return Parent.IsEmpty() ? Name : Parent + TEXT(".") + Name;
-	}
-
 	/** Fails with an error naming the first field of Object that is not in Known. */
-	bool CheckKnownFields(const FJsonObject& Object, const FString& Path, const TSet<FString>& Known, FString& OutError)
+	bool CheckKnownFields(const FJsonObject& Object, const TSet<FString>& Known, FString& OutError)
 	{
 		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object.Values)
 		{
 			if (!Known.Contains(Pair.Key))
 			{
-				OutError = FString::Printf(TEXT("unknown field '%s'"), *FieldPath(Path, Pair.Key));
+				OutError = FString::Printf(TEXT("unknown field '%s'"), *Pair.Key);
 				return false;
 			}
 		}
@@ -363,17 +331,17 @@ namespace
 		return true;
 	}
 
-	/** Reads an optional object field of Parent (whose path is ParentPath). Out stays null if the field is missing. */
-	bool GetObjectField(const FJsonObject& Parent, const FString& ParentPath, const TCHAR* Name, TSharedPtr<FJsonObject>& Out, FString& OutError)
+	/** Reads an optional object field. Out stays null if the field is missing. */
+	bool GetObjectField(const FJsonObject& Object, const TCHAR* Name, TSharedPtr<FJsonObject>& Out, FString& OutError)
 	{
-		const TSharedPtr<FJsonValue>* Value = Parent.Values.Find(Name);
+		const TSharedPtr<FJsonValue>* Value = Object.Values.Find(Name);
 		if (!Value)
 		{
 			return true;
 		}
 		if (!Value->IsValid() || (*Value)->Type != EJson::Object)
 		{
-			OutError = FString::Printf(TEXT("'%s' must be an object"), *FieldPath(ParentPath, Name));
+			OutError = FString::Printf(TEXT("'%s' must be an object"), Name);
 			return false;
 		}
 		Out = (*Value)->AsObject();
@@ -555,11 +523,11 @@ bool GetPackageName(const FString& JsonRoot, const FString& JsonPath, FString& O
 	return FPackageName::IsValidLongPackageName(OutPackageName);
 }
 
-FAssetDefaults Capture(UObject* Asset)
+FAssetDocument Capture(UObject* Asset)
 {
-	FAssetDefaults Doc;
+	FAssetDocument Doc;
 	Doc.Asset = Asset->GetPackage()->GetName();
-	Doc.Parent = Asset->GetClass()->GetPathName();
+	Doc.Class = Asset->GetClass()->GetPathName();
 	for (const FProperty* Property : GetSyncedProperties(Asset->GetClass()))
 	{
 		Doc.Values.Add(Property->GetName(), ExportWhole(Property, Property->ContainerPtrToValuePtr<void>(Asset), Asset));
@@ -567,20 +535,18 @@ FAssetDefaults Capture(UObject* Asset)
 	return Doc;
 }
 
-FAssetDefaults Complete(UObject* Asset, const FAssetDefaults& Doc, FApplyResult* OutIssues)
+FAssetDocument Complete(UObject* Asset, const FAssetDocument& Doc, FApplyResult* OutIssues)
 {
 	FApplyResult Issues;
-	FAssetDefaults Result;
+	FAssetDocument Result;
 	Result.Asset = Doc.Asset;
-	Result.Parent = Doc.Parent;
+	Result.Class = Doc.Class;
 	Result.Values = ResolveValues(Asset->GetClass(), Doc, Issues);
-	const UObject* Baseline = Asset->GetArchetype();
 	for (const FProperty* Property : GetSyncedProperties(Asset->GetClass()))
 	{
 		if (!Result.Values.Contains(Property->GetName()))
 		{
-			const FBaselineValue Base(Property, Baseline);
-			Result.Values.Add(Property->GetName(), ExportWhole(Property, Base.Get(), Asset));
+			Result.Values.Add(Property->GetName(), ExportWhole(Property, GetDefaultValue(Property, Asset), Asset));
 		}
 	}
 	if (OutIssues)
@@ -609,24 +575,24 @@ FString HashClassDefaults(const UClass* Class)
 	return HashText(Text);
 }
 
-FString ToJson(const FAssetDefaults& Doc)
+FString ToJson(const FAssetDocument& Doc)
 {
 	FString Out;
 	Out += TEXT("{\n");
-	Out += FString::Printf(TEXT("  \"schema\": %d,\n"), FAssetDefaults::SchemaVersion);
+	Out += FString::Printf(TEXT("  \"schema\": %d,\n"), FAssetDocument::SchemaVersion);
 	Out += TEXT("  \"asset\": ");
 	AppendQuoted(Out, Doc.Asset);
-	Out += TEXT(",\n  \"parent\": ");
-	AppendQuoted(Out, Doc.Parent);
+	Out += TEXT(",\n  \"class\": ");
+	AppendQuoted(Out, Doc.Class);
 	Out += TEXT(",\n  \"values\": ");
 	AppendStringMap(Out, Doc.Values, 1);
 	Out += TEXT("\n}\n");
 	return Out;
 }
 
-bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError)
+bool FromJson(const FString& Json, FAssetDocument& OutDoc, FString& OutError)
 {
-	OutDoc = FAssetDefaults();
+	OutDoc = FAssetDocument();
 
 	TSharedPtr<FJsonObject> Root;
 	const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Json);
@@ -638,19 +604,16 @@ bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError)
 
 	// Schema first, so that an old file gets a useful message rather than "unknown field".
 	int32 Schema = 0;
-	if (!Root->TryGetNumberField(TEXT("schema"), Schema) || Schema < FAssetDefaults::OldestReadableSchema || Schema > FAssetDefaults::SchemaVersion)
+	if (!Root->TryGetNumberField(TEXT("schema"), Schema) || Schema != FAssetDocument::SchemaVersion)
 	{
-		OutError = Schema > 0 && Schema < FAssetDefaults::OldestReadableSchema
+		OutError = Schema > 0 && Schema < FAssetDocument::SchemaVersion
 			? FString::Printf(TEXT("schema %d is from an older version of the plugin; re-export the file (save the asset, or run -run=JsonDataAssetSync -export)"), Schema)
-			: FString::Printf(TEXT("'schema' must be %d (or %d, from an older version of the plugin)"), FAssetDefaults::SchemaVersion,
-				FAssetDefaults::OldestReadableSchema);
+			: FString::Printf(TEXT("'schema' must be %d"), FAssetDocument::SchemaVersion);
 		return false;
 	}
 
-	const bool bSchema2 = Schema == 2;
-	static const TSet<FString> KnownFields = { TEXT("schema"), TEXT("asset"), TEXT("parent"), TEXT("values") };
-	static const TSet<FString> KnownFields2 = { TEXT("schema"), TEXT("asset"), TEXT("parent"), TEXT("overrides") };
-	if (!CheckKnownFields(*Root, FString(), bSchema2 ? KnownFields2 : KnownFields, OutError))
+	static const TSet<FString> KnownFields = { TEXT("schema"), TEXT("asset"), TEXT("class"), TEXT("values") };
+	if (!CheckKnownFields(*Root, KnownFields, OutError))
 	{
 		return false;
 	}
@@ -659,45 +622,15 @@ bool FromJson(const FString& Json, FAssetDefaults& OutDoc, FString& OutError)
 		OutError = TEXT("'asset' must be the asset's package name");
 		return false;
 	}
-	Root->TryGetStringField(TEXT("parent"), OutDoc.Parent);
+	Root->TryGetStringField(TEXT("class"), OutDoc.Class);
 
-	if (!bSchema2)
-	{
-		// A missing "values" means that every value is the class default.
-		TSharedPtr<FJsonObject> Values;
-		return GetObjectField(*Root, FString(), TEXT("values"), Values, OutError)
-			&& (!Values.IsValid() || ReadStringMap(*Values, TEXT("values"), OutDoc.Values, OutError));
-	}
-
-	// Schema 2 held only what differs from the class defaults, under "overrides.self". A missing "overrides" or "self" means that
-	// nothing differs.
-	TSharedPtr<FJsonObject> Overrides;
-	if (!GetObjectField(*Root, FString(), TEXT("overrides"), Overrides, OutError))
-	{
-		return false;
-	}
-	if (!Overrides.IsValid())
-	{
-		return true;
-	}
-	const FString OverridesPath = TEXT("overrides");
-	static const TSet<FString> KnownOverrides = { TEXT("self") };
-	if (!CheckKnownFields(*Overrides, OverridesPath, KnownOverrides, OutError))
-	{
-		return false;
-	}
-
-	TSharedPtr<FJsonObject> Self;
-	return GetObjectField(*Overrides, OverridesPath, TEXT("self"), Self, OutError)
-		&& (!Self.IsValid() || ReadStringMap(*Self, FieldPath(OverridesPath, TEXT("self")), OutDoc.Values, OutError));
+	// A missing "values" means that every value is the class default.
+	TSharedPtr<FJsonObject> Values;
+	return GetObjectField(*Root, TEXT("values"), Values, OutError)
+		&& (!Values.IsValid() || ReadStringMap(*Values, TEXT("values"), OutDoc.Values, OutError));
 }
 
-TMap<FString, FString> Flatten(const FAssetDefaults& Doc)
-{
-	return Doc.Values;
-}
-
-bool ValuesEqual(const FAssetDefaults& A, const FAssetDefaults& B)
+bool ValuesEqual(const FAssetDocument& A, const FAssetDocument& B)
 {
 	if (A.Values.Num() != B.Values.Num())
 	{
@@ -714,7 +647,7 @@ bool ValuesEqual(const FAssetDefaults& A, const FAssetDefaults& B)
 	return true;
 }
 
-FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc)
+FApplyResult Apply(UObject* Asset, const FAssetDocument& Doc)
 {
 	FApplyResult Result;
 
@@ -731,9 +664,9 @@ FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc)
 	}
 
 	const FString AssetClass = Asset->GetClass()->GetPathName();
-	if (!Doc.Parent.IsEmpty() && !EqualsExact(Doc.Parent, AssetClass))
+	if (!Doc.Class.IsEmpty() && !EqualsExact(Doc.Class, AssetClass))
 	{
-		Result.Warnings.Add(FString::Printf(TEXT("class differs: JSON has %s, the asset has %s"), *Doc.Parent, *AssetClass));
+		Result.Warnings.Add(FString::Printf(TEXT("class differs: JSON has %s, the asset has %s"), *Doc.Class, *AssetClass));
 	}
 
 	// Pass 1: validate everything and parse the values. Nothing is written if anything is wrong. The document is a snapshot: a
@@ -743,11 +676,10 @@ FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc)
 	{
 		return Result;
 	}
-	const UObject* Baseline = Asset->GetArchetype();
 	TArray<FPendingWrite> Writes;
 	for (const FProperty* Property : GetSyncedProperties(Asset->GetClass()))
 	{
-		PrepareWrite(Property, Values.Find(Property->GetName()), Asset, Baseline, Result, Writes);
+		PrepareWrite(Property, Values.Find(Property->GetName()), Asset, Result, Writes);
 	}
 	if (Result.HasErrors())
 	{
@@ -773,17 +705,12 @@ FApplyResult Apply(UObject* Asset, const FAssetDefaults& Doc)
 	return Result;
 }
 
-void MarkModified(UObject* Asset)
-{
-	Asset->MarkPackageDirty();
-}
-
-FApplyResult Import(UObject* Asset, const FAssetDefaults& Doc)
+FApplyResult Import(UObject* Asset, const FAssetDocument& Doc)
 {
 	FApplyResult Result = Apply(Asset, Doc);
 	if (Result.Changed.Num() > 0)
 	{
-		MarkModified(Asset);
+		Asset->MarkPackageDirty();
 	}
 	return Result;
 }
@@ -793,7 +720,7 @@ FString NormalizeLineEndings(const FString& Text)
 	return Text.Replace(TEXT("\r\n"), TEXT("\n")).Replace(TEXT("\r"), TEXT("\n"));
 }
 
-bool LoadFile(const FString& Path, FAssetDefaults& OutDoc, FString& OutError)
+bool LoadFile(const FString& Path, FAssetDocument& OutDoc, FString& OutError)
 {
 	OutError.Reset();
 	if (!FPaths::FileExists(Path))
@@ -809,7 +736,7 @@ bool LoadFile(const FString& Path, FAssetDefaults& OutDoc, FString& OutError)
 	return FromJson(Text, OutDoc, OutError);
 }
 
-bool SaveFileIfChanged(const FString& Path, const FAssetDefaults& Doc, bool& bOutWritten)
+bool SaveFileIfChanged(const FString& Path, const FAssetDocument& Doc, bool& bOutWritten)
 {
 	bOutWritten = false;
 	const FString Json = ToJson(Doc);

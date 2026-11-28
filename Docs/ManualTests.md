@@ -88,7 +88,7 @@ Expected `.../DA_SyncItem.json`:
 {
   "schema": 3,
   "asset": "/Game/Developers/<you>/JsonSyncTest/DA_SyncItem",
-  "parent": "/Game/Developers/<you>/JsonSyncTest/PDA_SyncItem.PDA_SyncItem_C",
+  "class": "/Game/Developers/<you>/JsonSyncTest/PDA_SyncItem.PDA_SyncItem_C",
   "values": {
     "Damage": "10.000000",
     "Label": "Sword",
@@ -125,7 +125,7 @@ Expected: `Label` is still in `values`, with the class default `""`. Set it back
 
 1. In `IA_SyncTest`, set Value Type = Axis1D (float), or change any other property. Save.
 
-Expected: `IA_SyncTest.json` with `parent` `/Script/EnhancedInput.InputAction` and every synced value in `values`.
+Expected: `IA_SyncTest.json` with `class` `/Script/EnhancedInput.InputAction` and every synced value in `values`.
 
 ## 3. Reviewing JSON changes (Manual mode)
 
@@ -399,10 +399,10 @@ attempted at once and fail with the same toast). After each one, restore the fil
 | 4.5 | `"Damage": "2.0 extra"` | Apply fails: unexpected text after the value. |
 | 4.6 | `"Secret": "1"` and change `Damage` | Not a bad file either: `Secret` is skipped with the warning "property is not synced", as the variable is not instance editable, and `Damage` is applied. |
 | 4.7 | Remove a closing `}` | Status "Cannot read the JSON" (orange). The detail line shows the parse error. No keys are listed; only **Write JSON** is shown (with the "Discard the unreadable JSON" tooltip), and it works. |
-| 4.8 | `"schema": 1` | "Cannot read the JSON", and the error says the file is from an older version of the plugin. With `"schema": 4`: "'schema' must be 3 (or 2, from an older version of the plugin)". |
+| 4.8 | `"schema": 2` | "Cannot read the JSON", and the error says the file is from an older version of the plugin. With `"schema": 4`: "'schema' must be 3". |
 | 4.9 | `"Damage": 4` (a number) | "Cannot read the JSON": the value must be a string. |
 | 4.10 | Add a top-level field `"reset": []` | "Cannot read the JSON": unknown field. |
-| 4.11 | Add a top-level `"overrides": {}` (the format 2 field) | "Cannot read the JSON": unknown field `overrides`. |
+| 4.11 | Rename `"class"` to `"parent"` | "Cannot read the JSON": unknown field `parent`. |
 | 4.12 | Git conflict markers (`<<<<<<<`) in the file | "Cannot read the JSON". |
 
 **4.13 Wrong `asset` field (known issue)**
@@ -535,7 +535,7 @@ the asset, run `-export`, or exclude its folder).
 
 Expected: the JSON is written and no toast appears.
 
-**7.3 JSON of a Blueprint (from an older version of the plugin)**
+**7.3 JSON whose asset is not a data asset**
 
 1. Copy `DA_SyncItem.json` to `PDA_SyncItem.json` and set its `"asset"` to the Blueprint's package. Refresh.
 
@@ -750,31 +750,6 @@ Expected: an error about the path. With no action, or with two actions, you also
 
 In Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`. Otherwise `-dir=/Game/...` becomes a Windows path and is rejected.
 
-**11.8 Upgrading from format 2**
-
-1. Rewrite `DA_SyncItem.json` by hand in format 2, with only the values that differ from the class defaults:
-
-   ```json
-   {
-     "schema": 2,
-     "asset": "/Game/Developers/<you>/JsonSyncTest/DA_SyncItem",
-     "parent": "/Game/Developers/<you>/JsonSyncTest/PDA_SyncItem.PDA_SyncItem_C",
-     "overrides": { "self": { "Damage": "10.000000", "Label": "Sword" } }
-   }
-   ```
-
-   (use the asset's current values). Start the editor.
-
-Expected: nothing is listed: the keys the file lacks take the class defaults, which equal the asset's values. Close the editor.
-
-2. Run `-verify`.
-
-Expected: exit code 1 for `DA_SyncItem.json`.
-
-3. Run `-export`, then `-verify`.
-
-Expected: the file is format 3 with every value, and `-verify` exits with 0.
-
 ## 12. `.uasset` changes and class changes
 
 These tests make a `.uasset` change arrive without its JSON, as when a teammate commits only the `.uasset`. The trick: keep a copy
@@ -828,7 +803,7 @@ Expected: listed with every differing key (`Damage`, `Label`) as **Conflict**, a
 
 **12.6 JSON written for another class**
 
-1. In `DA_SyncItem.json`, change `"parent"` to `PDA_SyncItemAlt`'s class path
+1. In `DA_SyncItem.json`, change `"class"` to `PDA_SyncItemAlt`'s class path
    (`/Game/Developers/<you>/JsonSyncTest/PDA_SyncItemAlt.PDA_SyncItemAlt_C`), without changing values. Refresh.
 
 Expected:
@@ -837,7 +812,7 @@ Expected:
   Apply. The Output Log has a warning naming both.
 - **Apply** is enabled (nothing to choose) and writes the asset's real class back.
 
-2. Change `"parent"` again and also a value. Refresh.
+2. Change `"class"` again and also a value. Refresh.
 
 Expected: listed as "class differs"; nothing is applied automatically.
 
@@ -935,9 +910,10 @@ Expected: nothing is listed, and `"classes"` is back with an entry per data asse
 
 **12.14 Cache from an older plugin version**
 
-1. Close the editor. In `cache.json`, delete the `"asset"` field of every entry. Start.
+1. Close the editor. In `cache.json`, change `"version"` to `2`. Start.
 
-Expected: nothing is listed, and `cache.json` has the `"asset"` fields again.
+Expected: nothing is listed (every file is compared once and matches its asset), and `cache.json` is version 3 again with every
+entry.
 
 ## 13. Notifications for problems
 

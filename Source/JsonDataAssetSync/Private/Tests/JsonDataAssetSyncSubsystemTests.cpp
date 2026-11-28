@@ -154,7 +154,7 @@ namespace JsonDataAssetSync::Tests
 		/** The JSON file's values, e.g. Speed -> 2.000000; empty if it cannot be read. */
 		TMap<FString, FString> ReadValues(const UObject* Asset) const
 		{
-			FAssetDefaults Doc;
+			FAssetDocument Doc;
 			FString Error;
 			return LoadFile(GetJsonPath(Asset), Doc, Error) ? Doc.Values : TMap<FString, FString>();
 		}
@@ -162,7 +162,7 @@ namespace JsonDataAssetSync::Tests
 		/** Writes the asset's JSON with these values, as a git pull or a teammate's edit would. A key it lacks is the class default. */
 		bool WriteValues(UJsonDataAssetSyncTestAsset* Asset, const TMap<FString, FString>& Values) const
 		{
-			FAssetDefaults Doc = Capture(Asset);
+			FAssetDocument Doc = Capture(Asset);
 			Doc.Values = Values;
 			return WriteText(Asset, ToJson(Doc));
 		}
@@ -445,7 +445,7 @@ bool FJsonDataAssetSyncSubsystemMissingTest::RunTest(const FString&)
 	// A JSON whose asset is gone, listed before: forgotten, and the file is only reported.
 	const FString Gone = TEXT("/Game/JsonDataAssetSyncTests/DA_Gone_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const FString GonePath = GetJsonPath(Scope.JsonRoot, Gone);
-	TestTrue(TEXT("Write a JSON without its asset"), FFileHelper::SaveStringToFile(TEXT("{\"schema\": 2, \"asset\": \"") + Gone + TEXT("\"}\n"), *GonePath));
+	TestTrue(TEXT("Write a JSON without its asset"), FFileHelper::SaveStringToFile(TEXT("{\"schema\": 3, \"asset\": \"") + Gone + TEXT("\"}\n"), *GonePath));
 	Scope.SetEntry(Gone, { TEXT("old"), TEXT("old"), true });
 	Scope.Sync();
 	TestNull(TEXT("Its entry is removed"), Scope.FindEntry(Gone));

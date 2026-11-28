@@ -4,7 +4,7 @@
 
 namespace JsonDataAssetSync
 {
-	struct FAssetDefaults;
+	struct FAssetDocument;
 
 	/** What the editor knows about one asset's JSON file. */
 	struct FSyncEntry
@@ -14,7 +14,7 @@ namespace JsonDataAssetSync
 
 		/**
 		 * The package's saved hash (UPackage::GetSavedHash) at that time, so that a .uasset that changed without its JSON (e.g.
-		 * committed alone) is noticed without loading every asset. Empty if unknown, e.g. in a cache from an older plugin version.
+		 * committed alone) is noticed without loading every asset. Empty if the asset registry did not know it.
 		 */
 		FString AssetHash;
 
@@ -57,7 +57,7 @@ namespace JsonDataAssetSync
 	 * Keys whose value differs between the JSON file and the asset, sorted, each with the side that changed it.
 	 * Base is the asset as it was when the JSON change was detected; null if that is unknown.
 	 */
-	TArray<FKeyDiff> DiffKeys(const FAssetDefaults* Base, const FAssetDefaults& File, const FAssetDefaults& Current);
+	TArray<FKeyDiff> DiffKeys(const FAssetDocument* Base, const FAssetDocument& File, const FAssetDocument& Current);
 
 	/** Where the base of a newly detected difference comes from. */
 	enum class EBaseSource : uint8
@@ -83,8 +83,8 @@ namespace JsonDataAssetSync
 		bool bAssetChanged = false;
 		/** The asset has unsaved edits. */
 		bool bAssetDirty = false;
-		/** The JSON names a different class than the asset has, so its values are relative to other class defaults. */
-		bool bParentDiffers = false;
+		/** The JSON names a different class than the asset has, so its values may not fit the asset's class. */
+		bool bClassDiffers = false;
 		/**
 		 * The defaults of the asset's class changed since the last sync. If neither the JSON nor the .uasset changed, the asset's
 		 * differences came from the class: the JSON's values win.
@@ -98,10 +98,10 @@ namespace JsonDataAssetSync
 	 * Whether Automatic mode may apply the JSON without asking: the base is known, the classes agree, no key conflicts, and the JSON
 	 * changed at least one key. A JSON that is only out of date (every key changed in the asset) is left for the user.
 	 */
-	bool CanAutoApply(bool bHasBase, bool bParentDiffers, const TArray<FKeyDiff>& Keys);
+	bool CanAutoApply(bool bHasBase, bool bClassDiffers, const TArray<FKeyDiff>& Keys);
 
 	/** Current with the given keys taken from Source. A key that Source does not list is removed, which Apply resets to the class default. */
-	FAssetDefaults TakeKeys(const FAssetDefaults& Current, const FAssetDefaults& Source, const TArray<FString>& Keys);
+	FAssetDocument TakeKeys(const FAssetDocument& Current, const FAssetDocument& Source, const TArray<FString>& Keys);
 
 	/**
 	 * Local sync state per package, plus the base documents of pending assets. Lives in Saved/, never committed.
@@ -132,8 +132,8 @@ namespace JsonDataAssetSync
 		const FString* FindClassHash(const FString& ClassPath) const { return ClassHashes.Find(ClassPath); }
 		void SetClassHash(const FString& ClassPath, const FString& Hash) { ClassHashes.Add(ClassPath, Hash); }
 
-		bool SaveBase(const FString& PackageName, const FAssetDefaults& Base) const;
-		bool LoadBase(const FString& PackageName, FAssetDefaults& OutBase) const;
+		bool SaveBase(const FString& PackageName, const FAssetDocument& Base) const;
+		bool LoadBase(const FString& PackageName, FAssetDocument& OutBase) const;
 		void DeleteBase(const FString& PackageName) const;
 
 	private:
