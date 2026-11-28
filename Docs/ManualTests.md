@@ -57,7 +57,7 @@ Some `Condition failed` lines may appear at startup. They come from the engine's
 | Log | Output Log, filtered by the category `LogJsonDataAssetSync` |
 | Tab | **Window > JSON Sync**, or the JSON Sync entry in the status bar |
 | Rerun the check | **Refresh** in the tab, or the console command `JsonDataAssetSync.Sync` |
-| Write missing JSON | **Write Missing JSON** in the tab, or the console command `JsonDataAssetSync.WriteMissing` |
+| Write missing JSON | **Write Missing JSON** on the missing-pairs toast, or the console command `JsonDataAssetSync.WriteMissing` |
 | Settings | **Project Settings > Plugins > JSON Data Asset Sync** |
 
 Keep a text editor open on the JSON folder. Unless a test says otherwise, use the default settings (Mode Automatic, no Excluded
@@ -541,13 +541,13 @@ Expected: the JSON is written and no toast appears.
 Expected: a success toast "wrote the JSON of 2 data asset(s): DA_SyncItem, IA_SyncTest". Both files are back, the same as before
 (git shows no change). Refresh: no toast.
 
-4. Delete `DA_SyncItem.json` again. Open `DA_SyncItem`, change `Label` without saving, and click **Write Missing JSON** in the
-   tab.
+4. Delete `DA_SyncItem.json` again. Open `DA_SyncItem`, change `Label` without saving. Press **Refresh** in the tab and click
+   **Write Missing JSON** on the toast.
 
 Expected: a warning toast: 1 has unsaved changes, save it to write its JSON. No file is written. Save the asset: the JSON is
 written.
 
-5. Click **Write Missing JSON** again.
+5. Run the console command `JsonDataAssetSync.WriteMissing`.
 
 Expected: "every data asset has its JSON file". No file changes.
 

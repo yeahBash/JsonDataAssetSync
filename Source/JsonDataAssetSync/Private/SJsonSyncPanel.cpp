@@ -310,15 +310,6 @@ void SJsonSyncPanel::Construct(const FArguments& InArgs)
 				.ToolTipText(LOCTEXT("RefreshTip", "Check the JSON files again, e.g. after a git pull (same as the console command JsonDataAssetSync.Sync)"))
 				.OnClicked(this, &SJsonSyncPanel::OnRefreshClicked)
 			]
-			+ SHorizontalBox::Slot()
-			.AutoWidth()
-			.Padding(4.0f, 0.0f, 0.0f, 0.0f)
-			[
-				SNew(SButton)
-				.Text(LOCTEXT("WriteMissing", "Write Missing JSON"))
-				.ToolTipText(LOCTEXT("WriteMissingTip", "Write the JSON of every data asset that has none, e.g. after installing the plugin. Existing JSON files are not touched, and assets with unsaved changes are skipped (same as the console command JsonDataAssetSync.WriteMissing)."))
-				.OnClicked(this, &SJsonSyncPanel::OnWriteMissingClicked)
-			]
 		]
 
 		+ SVerticalBox::Slot()
@@ -817,15 +808,6 @@ FReply SJsonSyncPanel::OnRefreshClicked()
 	{
 		// Broadcasts OnPendingChanged, which refreshes this panel.
 		Owner->SyncFromJson();
-	}
-	return FReply::Handled();
-}
-
-FReply SJsonSyncPanel::OnWriteMissingClicked()
-{
-	if (UJsonDataAssetSyncSubsystem* Owner = Subsystem.Get())
-	{
-		Owner->WriteMissingJson();
 	}
 	return FReply::Handled();
 }

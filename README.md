@@ -45,8 +45,8 @@ Blueprints and Widget Blueprints are not synced.
 
    Files are compared byte for byte, and CRLF checkouts on Windows would otherwise show every file as changed.
 
-4. Write the JSON of the existing data assets once: in the editor, **Write Missing JSON** in **Window > JSON Sync** (or on the
-   toast that lists the data assets without JSON), or the commandlet's `-export` (see below). Commit the JSON folder
+4. Write the JSON of the existing data assets once: in the editor, **Write Missing JSON** on the notification that lists the data
+   assets without JSON (or the console command `JsonDataAssetSync.WriteMissing`), or the commandlet's `-export` (see below). Commit the JSON folder
    (`<Project>/JsonDataAssetSync/` by default) alongside the assets.
 
 ### Prebuilt copy for Blueprint-only projects
@@ -153,7 +153,7 @@ The start-up check (and `JsonDataAssetSync.Sync`) also looks for:
 - **a JSON file without its data asset**: the asset does not exist, or is not a data asset. Delete the file if the asset was
   deleted on purpose, or restore the asset.
 - **a data asset without its JSON file**, e.g. one added while the plugin was off, or before it was installed. Click **Write
-  Missing JSON** (on the notification, or in **Window > JSON Sync**), or save the asset. To leave a folder out on purpose, add it to
+  Missing JSON** on the notification, or save the asset. To leave a folder out on purpose, add it to
   **Excluded Folders**.
 
 Each one is logged as a warning with its fix, and one notification gives the counts. Nothing is changed until you act.
