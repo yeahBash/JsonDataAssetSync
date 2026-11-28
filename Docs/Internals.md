@@ -497,7 +497,8 @@ and the subsystem never run together.
 4. Registers for undo and redo (`GEditor->RegisterForUndo`; the subsystem is an `FEditorUndoClient`), and subscribes to
    `GEditor->OnBlueprintPreCompile`, `GEditor->OnBlueprintCompiled` and `FCoreUObjectDelegates::ReloadCompleteDelegate` (see
    [CheckClasses](#checkclasses-the-class-check)).
-5. Registers the console command `JsonDataAssetSync.Sync` (→ `SyncFromJson`).
+5. Registers the console commands `JsonDataAssetSync.Sync` (→ `SyncFromJson`) and `JsonDataAssetSync.WriteMissing`
+   (→ `WriteMissingJson`).
 6. Logs the synced roots and the JSON root.
 
 `OnFilesLoaded` shows the error toast for an unreadable cache, if any, then calls `SyncFromJson`.
@@ -605,9 +606,22 @@ Caveats:
 
 ReportMissingPairs calls `FindMissingPairs(GetJsonRoot())`. For each JSON file without its data asset it logs a warning with the
 fix (delete the file if the asset was deleted on purpose, or restore the asset); for each data asset without its JSON, a warning
-with its fix (save the asset or run `-export`, or add its folder to Excluded Folders). If there is any, it shows one warning toast
-with the two counts. It changes nothing. It runs after every sync, so the toast comes back on each Refresh until the pairs are
-fixed.
+with its fix (Write Missing JSON or save the asset, or add its folder to Excluded Folders). If there is any, it shows one warning
+toast with the two counts, 15 s, with a **Write Missing JSON** button when a data asset lacks its JSON. It changes nothing. It runs
+after every sync, so the toast comes back on each Refresh until the pairs are fixed.
+
+#### WriteMissingJson
+
+`WriteMissingJson()` takes `FindMissingPairs(GetJsonRoot()).AssetsWithoutJson` and, under a slow task, for each package:
+
+1. Skips it if its JSON file exists now (it is the truth, so it is never overwritten here) or it is pending (the tab handles it).
+2. Loads the asset. One that cannot be loaded is a failure, logged as an error.
+3. Skips a dirty asset (logged at Display): its JSON would hold values the `.uasset` does not, and its save writes the JSON anyway.
+4. Otherwise `WriteJson`, which writes `Capture(asset)` and records the entry as synced.
+
+It ends with one toast: "every data asset has its JSON file" if there was nothing to do, else what was written, what has unsaved
+changes and what failed (Success, Warning or Error by the worst). It is the console command `JsonDataAssetSync.WriteMissing`, the
+tab's **Write Missing JSON** button and the button of the missing-pairs toast. The tests call the overload that takes the packages.
 
 #### Detect: one changed file
 
@@ -798,7 +812,8 @@ program holds it open).
   | Toast | Level | When |
   |---|---|---|
   | "N JSON files could not be checked" | Error | a sync found unreadable files or assets that cannot be loaded |
-  | "N JSON files have no data asset, N data assets have no JSON file" | Warning | a sync found missing pairs |
+  | "N JSON files have no data asset, N data assets have no JSON file" | Warning | a sync found missing pairs (with Write Missing JSON if a data asset lacks its JSON) |
+  | "wrote the JSON of N data asset(s)…" | Success, Warning or Error | Write Missing JSON finished (Warning: some have unsaved changes; Error: some failed) |
   | "cannot read cache.json" | Error | at the first sync, if `Initialize` could not read the cache |
   | "cannot write cache.json" | Error | the first failed cache save; later failures are only logged until a save works |
   | "cannot write / delete <file>" | Error | a JSON file cannot be written (save, Write JSON, rename) or deleted (rename, delete) |
@@ -819,7 +834,7 @@ program holds it open).
 
 `SJsonSyncPanel` is a compound widget laid out like a merge tool:
 
-- a summary line and a **Refresh** button (= `SyncFromJson`);
+- a summary line, a **Refresh** button (= `SyncFromJson`) and a **Write Missing JSON** button (= `WriteMissingJson`);
 - on the left (30%), the **asset list**: Asset, Status. Status, first match wins: "Cannot read the JSON" (orange),
   "N keys, class differs" (orange), "N keys, asset changed" (orange), "N keys, class defaults changed" (orange without a base),
   "N keys, conflicts" (orange), "N keys". Double-clicking an
@@ -943,7 +958,7 @@ A manual Apply JSON leaves an undo step for a deleted test asset, so run them he
 | `Manual` | a JSON change is listed with a base (`Json` key), the asset untouched; Apply and Save applies, saves and records the sync |
 | `SaveGuard` | a save after the JSON changed (no sync in between) does not write the JSON and lists the asset without a base; applying one key and saving writes the taken and the kept values |
 | `AssetChanged` | a new `.uasset` with its old JSON is listed as out of date (`Asset` key), not applied in Automatic mode, and the next save writes the JSON |
-| `MissingFiles` | a listed asset whose JSON is deleted is dropped from the list and the cache; a listed JSON whose asset is gone is forgotten, its file kept |
+| `MissingFiles` | a listed asset whose JSON is deleted is dropped from the list and the cache; a listed JSON whose asset is gone is forgotten, its file kept; `WriteMissingJson` writes a saved asset's JSON and records it, skips one with unsaved changes, and does not touch an existing file |
 | `ClassCheck` | (Automatic) the first check records the class hash; after a class default change, an asset that took it gets the JSON's value back and is saved, its JSON unchanged; one with unsaved edits is listed with every key a conflict; the new hash is recorded |
 | `ClassGuard` | (Manual) a save after a class change and before the check does not write the JSON, lists the asset without a base and queues the check; the check lists another asset with a `Json` key and records the class change in the cache; saving a listed asset does not write the JSON; Apply and Save restores the old value |
 
@@ -1081,7 +1096,7 @@ is never skipped by the hash check.
   loads every synced asset once. Files that match are recorded. Files that differ are pending **without a base**, all keys
   Conflict, and nothing is applied automatically.
 - *JSON file deleted, asset kept*: reported as a data asset without its JSON at every sync, until the asset is saved (which writes
-  the file again) or `-export` runs. `-verify` reports it missing.
+  the file again), Write Missing JSON or `-export` runs. `-verify` reports it missing.
 - *Asset deleted (by a pull), JSON kept*: reported as a JSON without its data asset at every sync, until the file is removed.
 - *JSON whose asset is not a data asset* (e.g. a Blueprint at that path): the file is reported as a JSON without its data asset,
   and any cache entry for it is dropped. Delete the file.
@@ -1167,7 +1182,7 @@ is never skipped by the hash check.
 
 - *Changing `JsonDir`*: the next save writes into the new folder. The old folder is left as it is, and the cache's hashes refer to
   old files. A file that appears in the new folder with no matching hash is compared once. Every data asset without a file in the
-  new folder is reported as a missing pair until `-export` runs.
+  new folder is reported as a missing pair until Write Missing JSON or `-export` runs.
 - *Switching to Manual*: nothing is applied on start any more; pending assets stay as they are.
 - *Adding an excluded folder*: its assets and files are no longer written, read, checked or reported. Existing JSON files stay on
   disk, and their cache entries stay until the folder is synced again.

@@ -19,6 +19,7 @@
 #include "Misc/ITransaction.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopedSlowTask.h"
 #include "ScopedTransaction.h"
 #include "Styling/AppStyle.h"
 #include "UObject/ObjectSaveContext.h"
@@ -263,6 +264,10 @@ void UJsonDataAssetSyncSubsystem::Initialize(FSubsystemCollectionBase& Collectio
 		TEXT("JsonDataAssetSync.Sync"),
 		TEXT("Checks for JSON files that changed on disk since the last sync (e.g. after a git pull) and lists them in the JSON Sync tab."),
 		FConsoleCommandDelegate::CreateUObject(this, &UJsonDataAssetSyncSubsystem::SyncFromJson));
+	WriteMissingCommand = IConsoleManager::Get().RegisterConsoleCommand(
+		TEXT("JsonDataAssetSync.WriteMissing"),
+		TEXT("Writes the JSON of every synced data asset that has no JSON file. Existing files are not touched; assets with unsaved changes are skipped."),
+		FConsoleCommandDelegate::CreateWeakLambda(this, [this]() { WriteMissingJson(); }));
 
 	UE_LOG(LogJsonDataAssetSync, Log, TEXT("Syncing data assets under %s with %s"), *FString::Join(GetSyncedRoots(), TEXT(", ")), *GetJsonRoot());
 }
@@ -279,10 +284,13 @@ void UJsonDataAssetSyncSubsystem::Deinitialize()
 	FTSTicker::GetCoreTicker().RemoveTicker(RemovalTicker);
 	FTSTicker::GetCoreTicker().RemoveTicker(ClassCheckTicker);
 	FCoreUObjectDelegates::ReloadCompleteDelegate.Remove(ReloadCompleteHandle);
-	if (SyncCommand)
+	for (IConsoleObject** Command : { &SyncCommand, &WriteMissingCommand })
 	{
-		IConsoleManager::Get().UnregisterConsoleObject(SyncCommand);
-		SyncCommand = nullptr;
+		if (*Command)
+		{
+			IConsoleManager::Get().UnregisterConsoleObject(*Command);
+			*Command = nullptr;
+		}
 	}
 	if (GEditor)
 	{
@@ -1267,6 +1275,71 @@ bool UJsonDataAssetSyncSubsystem::WriteJson(UObject* Asset)
 	return true;
 }
 
+void UJsonDataAssetSyncSubsystem::WriteMissingJson()
+{
+	WriteMissingJson(FindMissingPairs(GetJsonRoot()).AssetsWithoutJson);
+}
+
+void UJsonDataAssetSyncSubsystem::WriteMissingJson(const TArray<FString>& Packages)
+{
+	TArray<FString> Written;
+	TArray<FString> Unsaved;
+	TArray<FString> Failed;
+	{
+		FScopedSlowTask Task(Packages.Num(), LOCTEXT("WritingMissing", "Writing the JSON of data assets that have none"));
+		Task.MakeDialogDelayed(1.0f);
+		for (const FString& PackageName : Packages)
+		{
+			Task.EnterProgressFrame();
+			// A file that appeared since is the truth now, and a pending asset is reviewed in the tab: neither is written here.
+			if (FPaths::FileExists(GetJsonPath(PackageName)) || Pending.Contains(PackageName))
+			{
+				continue;
+			}
+			UObject* Asset = FPackageName::DoesPackageExist(PackageName) ? LoadAsset(PackageName) : nullptr;
+			if (!Asset || !IsDataAsset(Asset))
+			{
+				UE_LOG(LogJsonDataAssetSync, Error, TEXT("%s: cannot load the data asset"), *PackageName);
+				Failed.Add(GetAssetName(PackageName));
+			}
+			else if (IsDirty(Asset))
+			{
+				UE_LOG(LogJsonDataAssetSync, Display, TEXT("%s: has unsaved changes, so its JSON is not written. Saving the asset writes it."), *PackageName);
+				Unsaved.Add(GetAssetName(PackageName));
+			}
+			else if (WriteJson(Asset))
+			{
+				Written.Add(GetAssetName(PackageName));
+			}
+			else
+			{
+				Failed.Add(GetAssetName(PackageName));
+			}
+		}
+	}
+
+	if (Written.Num() + Unsaved.Num() + Failed.Num() == 0)
+	{
+		Notify(LOCTEXT("NoMissingJson", "JSON Sync: every data asset has its JSON file"), ENotice::Success);
+		return;
+	}
+	TArray<FString> Lines;
+	if (Written.Num() > 0)
+	{
+		Lines.Add(FString::Printf(TEXT("wrote the JSON of %d data asset(s): %s"), Written.Num(), *JoinShort(Written)));
+	}
+	if (Unsaved.Num() > 0)
+	{
+		Lines.Add(FString::Printf(TEXT("%d have unsaved changes, save them to write their JSON: %s"), Unsaved.Num(), *JoinShort(Unsaved)));
+	}
+	if (Failed.Num() > 0)
+	{
+		Lines.Add(FString::Printf(TEXT("%d failed (see the Output Log): %s"), Failed.Num(), *JoinShort(Failed)));
+	}
+	Notify(FText::Format(LOCTEXT("WroteMissing", "JSON Sync: {0}"), FText::FromString(FString::Join(Lines, TEXT("; ")))),
+		Failed.Num() > 0 ? ENotice::Error : Unsaved.Num() > 0 ? ENotice::Warning : ENotice::Success);
+}
+
 bool UJsonDataAssetSyncSubsystem::IsJsonUnchanged(const FString& PackageName) const
 {
 	const FSyncEntry* Entry = Cache.Find(PackageName);
@@ -1344,7 +1417,7 @@ void UJsonDataAssetSyncSubsystem::ReportMissingPairs()
 	}
 	for (const FString& PackageName : Missing.AssetsWithoutJson)
 	{
-		UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: the data asset has no JSON file. Save the asset or run -run=JsonDataAssetSync -export, or add its folder to Excluded Folders."),
+		UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: the data asset has no JSON file. Click Write Missing JSON in Window > JSON Sync (or save the asset), or add its folder to Excluded Folders."),
 			*PackageName);
 	}
 
@@ -1357,8 +1430,23 @@ void UJsonDataAssetSyncSubsystem::ReportMissingPairs()
 	{
 		Lines.Add(FString::Printf(TEXT("%d data assets have no JSON file"), Missing.AssetsWithoutJson.Num()));
 	}
-	Notify(FText::Format(LOCTEXT("MissingPairs", "JSON Sync: {0}. See the Output Log (LogJsonDataAssetSync) for how to fix each one."),
-		FText::FromString(FString::Join(Lines, TEXT(", ")))), ENotice::Warning);
+	const FText Text = FText::Format(LOCTEXT("MissingPairs", "JSON Sync: {0}. See the Output Log (LogJsonDataAssetSync) for how to fix each one."),
+		FText::FromString(FString::Join(Lines, TEXT(", "))));
+	if (Missing.AssetsWithoutJson.Num() == 0)
+	{
+		Notify(Text, ENotice::Warning);
+		return;
+	}
+	UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s"), *Text.ToString());
+	FNotificationInfo Info(Text);
+	Info.ExpireDuration = 15.0f;
+	Info.Image = FAppStyle::GetBrush(TEXT("Icons.WarningWithColor"));
+	Info.ButtonDetails.Add(FNotificationButtonInfo(
+		LOCTEXT("WriteMissingButton", "Write Missing JSON"),
+		LOCTEXT("WriteMissingButtonTip", "Write the JSON of the data assets that have none. Existing JSON files are not touched."),
+		FSimpleDelegate::CreateWeakLambda(this, [this]() { WriteMissingJson(); }),
+		SNotificationItem::CS_None));
+	FSlateNotificationManager::Get().AddNotification(Info);
 }
 
 void UJsonDataAssetSyncSubsystem::NotifySaveSkipped(const FString& PackageName, ESaveSkipped Reason)

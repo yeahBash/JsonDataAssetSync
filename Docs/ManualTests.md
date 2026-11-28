@@ -57,6 +57,7 @@ Some `Condition failed` lines may appear at startup. They come from the engine's
 | Log | Output Log, filtered by the category `LogJsonDataAssetSync` |
 | Tab | **Window > JSON Sync**, or the JSON Sync entry in the status bar |
 | Rerun the check | **Refresh** in the tab, or the console command `JsonDataAssetSync.Sync` |
+| Write missing JSON | **Write Missing JSON** in the tab, or the console command `JsonDataAssetSync.WriteMissing` |
 | Settings | **Project Settings > Plugins > JSON Data Asset Sync** |
 
 Keep a text editor open on the JSON folder. Unless a test says otherwise, use the default settings (Mode Automatic, no Excluded
@@ -528,12 +529,27 @@ Expected:
 
 1. Close the editor. Delete `DA_SyncItem.json`. Start.
 
-Expected: a warning toast "JSON Sync: 1 data assets have no JSON file…", and a log warning naming the package with the fix (save
-the asset, run `-export`, or exclude its folder).
+Expected: a warning toast "JSON Sync: 1 data assets have no JSON file…" with a **Write Missing JSON** button, and a log warning
+naming the package with the fix (Write Missing JSON, save the asset, or exclude its folder).
 
 2. Open `DA_SyncItem` and save it (the asset editor's Save button saves even when nothing changed). Refresh.
 
 Expected: the JSON is written and no toast appears.
+
+3. Close the editor. Delete `DA_SyncItem.json` and `IA_SyncTest.json`. Start, and click **Write Missing JSON** on the toast.
+
+Expected: a success toast "wrote the JSON of 2 data asset(s): DA_SyncItem, IA_SyncTest". Both files are back, the same as before
+(git shows no change). Refresh: no toast.
+
+4. Delete `DA_SyncItem.json` again. Open `DA_SyncItem`, change `Label` without saving, and click **Write Missing JSON** in the
+   tab.
+
+Expected: a warning toast: 1 has unsaved changes, save it to write its JSON. No file is written. Save the asset: the JSON is
+written.
+
+5. Click **Write Missing JSON** again.
+
+Expected: "every data asset has its JSON file". No file changes.
 
 **7.3 JSON whose asset is not a data asset**
 

@@ -173,6 +173,7 @@ namespace JsonDataAssetSync::Tests
 		}
 
 		void Sync() const { Subsystem->SyncFromJson(); }
+		void WriteMissingJson(const TArray<FString>& Packages) const { Subsystem->WriteMissingJson(Packages); }
 		void CheckClasses() const { Subsystem->RunClassCheck(); }
 		bool IsClassCheckQueued() const { return Subsystem->ClassCheckTicker.IsValid(); }
 		const FString* FindClassHash(const UClass* Class) const { return Subsystem->Cache.FindClassHash(Class->GetPathName()); }
@@ -451,6 +452,27 @@ bool FJsonDataAssetSyncSubsystemMissingTest::RunTest(const FString&)
 	TestNull(TEXT("Its entry is removed"), Scope.FindEntry(Gone));
 	TestFalse(TEXT("Not listed"), Scope.Subsystem->GetPendingPackages().Contains(Gone));
 	TestTrue(TEXT("The file is kept"), FPaths::FileExists(GonePath));
+
+	// Write Missing JSON: a saved asset without JSON gets it and is synced; one with unsaved changes is left to its save; an existing
+	// file is not touched.
+	AddExpectedMessagePlain(TEXT("have unsaved changes"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	UJsonDataAssetSyncTestAsset* Saved = Scope.CreateAsset(TEXT("DA_WriteMissing"), 1.0);
+	UJsonDataAssetSyncTestAsset* Unsaved = Scope.CreateAsset(TEXT("DA_WriteMissingDirty"), 1.0);
+	UJsonDataAssetSyncTestAsset* HasJson = Scope.CreateAsset(TEXT("DA_WriteMissingKept"), 1.0);
+	for (UJsonDataAssetSyncTestAsset* Each : { Saved, Unsaved, HasJson })
+	{
+		TestTrue(TEXT("Saved"), Scope.Save(Each));
+	}
+	TestTrue(TEXT("JSON deleted"), IFileManager::Get().Delete(*Scope.GetJsonPath(Saved)) && IFileManager::Get().Delete(*Scope.GetJsonPath(Unsaved)));
+	FSubsystemScope::Edit(Unsaved, 5);
+	const FString KeptText = TEXT("{\"schema\": 3, \"asset\": \"") + FSubsystemScope::GetPackageName(HasJson) + TEXT("\"}\n");
+	TestTrue(TEXT("Hand-written JSON"), Scope.WriteText(HasJson, KeptText));
+	Scope.WriteMissingJson({ FSubsystemScope::GetPackageName(Saved), FSubsystemScope::GetPackageName(Unsaved),
+		FSubsystemScope::GetPackageName(HasJson) });
+	TestEqual(TEXT("Written"), Scope.ReadValues(Saved).FindRef(TEXT("Speed")), FString(TEXT("1.000000")));
+	TestTrue(TEXT("Recorded as synced"), Scope.IsSynced(Saved));
+	TestFalse(TEXT("Unsaved: not written"), FPaths::FileExists(Scope.GetJsonPath(Unsaved)));
+	TestEqual(TEXT("Existing file not touched"), Scope.ReadJson(HasJson), KeptText);
 	return true;
 }
 
