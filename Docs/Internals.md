@@ -620,8 +620,8 @@ after every sync, so the toast comes back on each Refresh until the pairs are fi
 4. Otherwise `WriteJson`, which writes `Capture(asset)` and records the entry as synced.
 
 It ends with one toast: "every data asset has its JSON file" if there was nothing to do, else what was written, what has unsaved
-changes and what failed (Success, Warning or Error by the worst). It is the console command `JsonDataAssetSync.WriteMissing`, the
-tab's **Write Missing JSON** button and the button of the missing-pairs toast. The tests call the overload that takes the packages.
+changes and what failed (Success, Warning or Error by the worst). It is the console command `JsonDataAssetSync.WriteMissing` and
+the **Write Missing JSON** button of the missing-pairs toast. The tests call the overload that takes the packages.
 
 #### Detect: one changed file
 
@@ -834,7 +834,7 @@ program holds it open).
 
 `SJsonSyncPanel` is a compound widget laid out like a merge tool:
 
-- a summary line, a **Refresh** button (= `SyncFromJson`) and a **Write Missing JSON** button (= `WriteMissingJson`);
+- a summary line and a **Refresh** button (= `SyncFromJson`);
 - on the left (30%), the **asset list**: Asset, Status. Status, first match wins: "Cannot read the JSON" (orange),
   "N keys, class differs" (orange), "N keys, asset changed" (orange), "N keys, class defaults changed" (orange without a base),
   "N keys, conflicts" (orange), "N keys". Double-clicking an

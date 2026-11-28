@@ -1417,7 +1417,7 @@ void UJsonDataAssetSyncSubsystem::ReportMissingPairs()
 	}
 	for (const FString& PackageName : Missing.AssetsWithoutJson)
 	{
-		UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: the data asset has no JSON file. Click Write Missing JSON in Window > JSON Sync (or save the asset), or add its folder to Excluded Folders."),
+		UE_LOG(LogJsonDataAssetSync, Warning, TEXT("%s: the data asset has no JSON file. Click Write Missing JSON on the notification (or run JsonDataAssetSync.WriteMissing, or save the asset), or add its folder to Excluded Folders."),
 			*PackageName);
 	}
 
